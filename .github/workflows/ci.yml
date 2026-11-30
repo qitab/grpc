@@ -24,7 +24,8 @@ jobs:
       - name: Download ccl
         if: matrix.lisp == 'ccl'
         run: |
-          curl -o ccl.tar.gz --location 'https://github.com/Clozure/ccl/releases/download/v1.12.2/ccl-1.12.2-linuxx86.tar.gz'
+          curl -fLo ccl.tar.gz 'https://github.com/Clozure/ccl/releases/download/v1.14/ccl-1.14-linuxx86.tar.gz'
+          echo "96fff67c53b56dc67acc06e92ff1774b73401564650669c95e7c63f1200a4f5d  ccl.tar.gz" | sha256sum -c
           tar -xzf ccl.tar.gz
 
       - name: Download sbcl
