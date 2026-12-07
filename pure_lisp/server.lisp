@@ -1,0 +1,605 @@
+;;; Copyright 2026 Google LLC
+;;;
+;;; Use of this source code is governed by an MIT-style
+;;; license that can be found in the LICENSE file or at
+;;; https://opensource.org/licenses/MIT.
+
+;;;; Pure-Lisp gRPC HTTP/2 server.
+
+(in-package #:cl-grpc)
+
+(defvar *server-thread-pool* nil
+  "Current server worker thread pool used by DISPATCH-REQUESTS when non-nil.")
+
+(defun grpc-insecure-server-credentials-create ()
+  "Returns an insecure server credentials token (for API parity with package grpc)."
+  :insecure)
+
+(defgeneric server-credentials-valid-p (credentials)
+  (:documentation
+   "Returns T if CREDENTIALS is a supported server credentials object.")
+  (:method (credentials)
+    (eq credentials (grpc-insecure-server-credentials-create))))
+
+(defgeneric server-credentials-handshake (credentials transport &key timeout)
+  (:documentation
+   "Wraps accepted TRANSPORT according to CREDENTIALS before HTTP/2 starts.
+Specialize this generic function alongside SERVER-CREDENTIALS-VALID-P to plug in
+custom transport security (e.g. TLS) on servers.")
+  (:method ((credentials (eql :insecure)) transport &key timeout)
+    (declare (ignore credentials timeout))
+    transport)
+  (:method (credentials transport &key timeout)
+    (declare (ignore transport timeout))
+    (error "Unsupported cl-grpc server credentials ~S." credentials)))
+
+;;; Server Structure
+
+(defstruct (grpc-server (:constructor %make-grpc-server))
+  "Pure-Lisp HTTP/2 gRPC server listening on a TCP-LISTENER."
+  (address "" :type string)
+  (listener nil)
+  (lock (bordeaux-threads:make-lock "cl-grpc-server-lock"))
+  (call-condvar (make-condvar :name "cl-grpc-server-call-cv"))
+  (calls-head nil :type list)
+  (calls-tail nil :type list)
+  ;; Direct reader-to-worker dispatch installed by DISPATCH-REQUESTS when using
+  ;; a thread pool, avoiding an extra acceptor-thread wakeup per RPC.
+  ;; DIRECT-CLAIMED-P is owned by one acceptor across its entire dynamic extent;
+  ;; DIRECT-ACTIVE-P permits reader threads to claim new slots; DIRECT-IN-FLIGHT
+  ;; counts reader threads currently submitting claimed calls to DIRECT-POOL.
+  (direct-claimed-p nil :type boolean)
+  (direct-active-p nil :type boolean)
+  (direct-done-p nil :type boolean)
+  (direct-in-flight 0 :type fixnum)
+  (direct-methods nil :type list)
+  (direct-pool nil)
+  (direct-remaining nil :type (or null fixnum))
+  (direct-done-cv (make-condvar :name "cl-grpc-server-direct-cv"))
+  (connections nil :type list)
+  ;; Accepted transports whose HTTP/2 handshake has not finished yet.
+  (pending-transports nil :type list)
+  (accept-thread nil)
+  (running-p t :type boolean)
+  ;; Limits and options captured when the server was created;
+  ;; the threads serving connections do not see the creator's dynamic bindings.
+  (server-creds :insecure)
+  (compression nil :type (or null keyword))
+  (handshake-timeout nil :type (or null real))
+  (max-concurrent-streams nil :type (or null integer))
+  (max-concurrent-connections nil :type (or null integer))
+  (max-header-list-size nil :type (or null integer))
+  (max-receive-message-size nil :type (or null integer)))
+
+(defun server-port (server)
+  "Returns the TCP port bound by SERVER."
+  (listener-port (grpc-server-listener server)))
+
+(defun %server-enqueue-call (server call)
+  (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+    (when (grpc-server-running-p server)
+      (let ((cell (list call)))
+        (if (grpc-server-calls-tail server)
+            (setf (cdr (grpc-server-calls-tail server)) cell
+                  (grpc-server-calls-tail server) cell)
+            (setf (grpc-server-calls-head server) cell
+                  (grpc-server-calls-tail server) cell)))
+      (condvar-notify (grpc-server-call-condvar server))
+      t)))
+
+(defun %server-dequeue-call (server)
+  "Blocks until a new incoming CALL arrives on SERVER, or returns NIL on shutdown."
+  (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+    (loop
+      (let ((head (grpc-server-calls-head server)))
+        (when head
+          (setf (grpc-server-calls-head server) (cdr head))
+          (unless (grpc-server-calls-head server)
+            (setf (grpc-server-calls-tail server) nil))
+          (return (car head))))
+      (unless (grpc-server-running-p server)
+        (return nil))
+      (condvar-wait (grpc-server-call-condvar server)
+                    (grpc-server-lock server)))))
+
+;;; Server-Side Stream Operations
+
+(defun server-send-status (call &optional (status-code :grpc-status-ok)
+                                          (with-recv-close nil)
+                                          (status-details nil)
+                                          trailing-metadata)
+  "Sends gRPC status trailers (with END_STREAM) from the server on CALL."
+  (declare (type call call) (ignore with-recv-close))
+  (unless (call-server-send-status-p call)
+    (setf (call-server-send-status-p call) t)
+    (let* ((trailers-only-p (not (call-initial-metadata-sent-p call)))
+           (headers (build-grpc-trailers status-code
+                                         :status-message status-details
+                                         :metadata trailing-metadata
+                                         :trailers-only-p trailers-only-p)))
+      (ignore-errors
+        (http2-send-headers (call-connection call) (call-stream call)
+                            headers :end-stream t))
+      (when trailers-only-p
+        (setf (call-initial-metadata-sent-p call) t))))
+  t)
+
+(defun server-recv-close (call)
+  "Waits until the client half-closes (END_STREAM) or resets CALL."
+  (declare (type call call))
+  (when (call-stream call)
+    (http2-stream-wait-end (call-stream call) :deadline (call-deadline-time call)))
+  t)
+
+;;; Server Method Dispatch
+
+(defun %find-matching-method (call-path methods)
+  "Finds the METHOD-DETAILS matching CALL-PATH, tolerating optional leading '/'."
+  (or (find call-path methods :test #'string= :key #'method-details-name)
+      (let ((normalized (normalize-grpc-path call-path)))
+        (find normalized methods
+              :test #'string=
+              :key (lambda (m) (normalize-grpc-path (method-details-name m)))))))
+
+(defun call-method-action (method call)
+  "Invokes METHOD's action on CALL, reading and deserializing the single request
+message first for non-input-streaming methods."
+  (if (method-details-input-streaming-p method)
+      (funcall (method-details-action method) call)
+      (let* ((messages (or (receive-message call)
+                           (error 'grpc-server-abort
+                                  :status-code :grpc-status-internal
+                                  :status-message "Failed to receive request message.")))
+             (message (concatenate-byte-vectors messages))
+             (deserialized-message (funcall (method-details-deserializer method) message)))
+        (funcall (method-details-action method) deserialized-message call))))
+
+(defun %report-handler-error (condition call)
+  (let ((hook *on-handler-error*))
+    (when hook
+      (ignore-errors (funcall hook condition (call-method-name call))))))
+
+(defun handle-server-call (call methods)
+  "Executes the method handler in METHODS matching CALL, sends response and status
+trailers, and removes the stream from the HTTP/2 connection."
+  (unwind-protect
+       (handler-case
+           (let ((method (%find-matching-method (call-method-name call) methods)))
+             (if method
+                 (let ((input-streaming-p (method-details-input-streaming-p method)))
+                   (flet ((finish (status-code &optional status-message)
+                            (server-send-status call status-code input-streaming-p
+                                                status-message
+                                                (call-trailing-metadata call))))
+                     (handler-case
+                         (let ((response (call-method-action method call)))
+                           (cond
+                             ((call-server-send-status-p call)
+                              nil)
+                             ((method-details-output-streaming-p method)
+                              (finish :grpc-status-ok))
+                             ((not (call-initial-metadata-sent-p call))
+                              (%check-deadline call)
+                              (let* ((comp (call-compression call))
+                                     (resp-hdrs (if (eq comp :gzip)
+                                                    *grpc-gzip-response-headers*
+                                                    *grpc-default-response-headers*))
+                                     (payload (funcall (method-details-serializer method) response))
+                                     (trailers (build-grpc-trailers
+                                                :grpc-status-ok
+                                                :metadata (call-trailing-metadata call))))
+                                (http2-send-grpc-unary-response
+                                 (call-connection call)
+                                 (call-stream call)
+                                 resp-hdrs
+                                 payload
+                                 trailers
+                                 :deadline (call-deadline-time call)
+                                 :compression comp)
+                                (setf (call-initial-metadata-sent-p call) t
+                                      (call-server-send-status-p call) t)))
+                             (t
+                              (send-message call (funcall (method-details-serializer method)
+                                                          response))
+                              (finish :grpc-status-ok))))
+                       (grpc-server-abort (condition)
+                         (finish (abort-status-code condition)
+                                 (abort-status-message condition)))
+                       (grpc-call-error (condition)
+                         ;; E.g. an oversized or compressed request, an expired
+                         ;; deadline, or a client that cancelled.
+                         (finish (call-error condition)
+                                 (call-error-status-message condition)))
+                       (error (condition)
+                         ;; The condition text stays on the server: it can hold
+                         ;; internal details that do not belong on the wire.
+                         (%report-handler-error condition call)
+                         (finish :grpc-status-internal
+                                 "Unhandled error in RPC handler")))))
+                 ;; Unknown method -> Trailers-Only UNIMPLEMENTED
+                 (server-send-status call
+                                     :grpc-status-unimplemented
+                                     nil
+                                     (format nil "Method ~A not found"
+                                             (call-method-name call)))))
+         ;; Building the status itself failed (unknown status keyword, illegal
+         ;; trailing metadata). FREE-CALL-DATA resets the stream so the client
+         ;; is not left waiting.
+         (error (condition)
+           (%report-handler-error condition call)))
+    (free-call-data call)))
+
+(defun %submit-server-call (pool call methods)
+  (unless (thread-pool-submit
+           pool
+           (lambda ()
+             (handle-server-call call methods)))
+    ;; THREAD-POOL was shut down under us.
+    (server-send-status call :grpc-status-unavailable nil
+                        "Server is shutting down")
+    (free-call-data call)))
+
+(defun %server-dequeue-call-locked (server)
+  (let ((head (grpc-server-calls-head server)))
+    (when head
+      (setf (grpc-server-calls-head server) (cdr head))
+      (unless (grpc-server-calls-head server)
+        (setf (grpc-server-calls-tail server) nil))
+      (car head))))
+
+(defun dispatch-requests (methods server &key (exit-count nil)
+                                              (thread-pool *server-thread-pool*))
+  "Dequeues incoming calls from SERVER and dispatches them to METHODS.
+When EXIT-COUNT is non-nil, exits after dispatching EXIT-COUNT calls.
+When THREAD-POOL is a THREAD-POOL instance, executes each call on THREAD-POOL."
+  (when (and exit-count (<= exit-count 0))
+    (return-from dispatch-requests))
+  ;; Fast path: when using a thread pool and no other acceptor holds direct
+  ;; dispatch, let connection reader threads submit directly to THREAD-POOL.
+  (when thread-pool
+    (let ((claimed-p nil)
+          (waiting-p nil)
+          (queued nil))
+      (unwind-protect
+           (progn
+             (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+               (unless (grpc-server-direct-claimed-p server)
+                 (setf claimed-p t
+                       (grpc-server-direct-claimed-p server) t)
+                 (let ((remaining exit-count))
+                   (loop while (and (or (null remaining) (plusp remaining))
+                                    (grpc-server-calls-head server))
+                         do (push (%server-dequeue-call-locked server) queued)
+                            (when remaining (decf remaining)))
+                   (when (or (null remaining) (plusp remaining))
+                     (setf waiting-p t
+                           (grpc-server-direct-active-p server) t
+                           (grpc-server-direct-done-p server) nil
+                           (grpc-server-direct-methods server) methods
+                           (grpc-server-direct-pool server) thread-pool
+                           (grpc-server-direct-remaining server) remaining)))))
+             (when claimed-p
+               (dolist (call (nreverse queued))
+                 (%submit-server-call thread-pool call methods))
+               (when waiting-p
+                 (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+                   (loop while (and (grpc-server-running-p server)
+                                    (not (grpc-server-direct-done-p server)))
+                         do (condvar-wait
+                             (grpc-server-direct-done-cv server)
+                             (grpc-server-lock server)))))
+               (return-from dispatch-requests)))
+        (when claimed-p
+          (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+            (setf (grpc-server-direct-active-p server) nil)
+            (loop while (plusp (grpc-server-direct-in-flight server))
+                  do (condvar-wait (grpc-server-direct-done-cv server)
+                                   (grpc-server-lock server)))
+            (setf (grpc-server-direct-claimed-p server) nil
+                  (grpc-server-direct-done-p server) nil
+                  (grpc-server-direct-methods server) nil
+                  (grpc-server-direct-pool server) nil
+                  (grpc-server-direct-remaining server) nil))))))
+  (loop for calls-received from 0
+        while (or (not exit-count)
+                  (< calls-received exit-count))
+        for call = (%server-dequeue-call server)
+        while call
+        do (if thread-pool
+               (%submit-server-call thread-pool call methods)
+               (handle-server-call call methods))))
+
+(defun resolve-server-thread-pool (thread-pool num-threads)
+  "Resolves THREAD-POOL (:DEFAULT, a THREAD-POOL instance, or NIL) and
+NUM-THREADS and returns (VALUES pool owns-pool-p)."
+  (etypecase thread-pool
+    (null
+     (values nil nil))
+    ((eql :default)
+     (etypecase num-threads
+       (null
+        (values nil nil))
+       ((integer 1 *)
+        (values (make-thread-pool :name "cl-gRPC Server Worker"
+                                  :max-threads num-threads)
+                t))))
+    (thread-pool
+     (values thread-pool nil))))
+
+;;; Server Connection Acceptor
+
+(defun %grpc-content-type-p (content-type)
+  "Returns T if CONTENT-TYPE is application/grpc, optionally with a +subtype or
+;parameter suffix."
+  (let ((prefix "application/grpc"))
+    (and content-type
+         (>= (length content-type) (length prefix))
+         (string-equal prefix content-type :end2 (length prefix))
+         (or (= (length content-type) (length prefix))
+             (find (char content-type (length prefix)) "+;")))))
+
+(defparameter *empty-server-context*
+  (make-context :deadline -1.0d0)
+  "Shared read-only context for incoming calls with no deadline or user metadata.")
+
+(defun %on-incoming-h2-stream (server conn stream)
+  "Callback invoked by an HTTP/2 server connection when a client opens a stream."
+  (let* ((headers (http2-stream-request-headers stream))
+         (path (or (cdr (assoc ":path" headers :test #'string=)) ""))
+         (timeout-str (cdr (assoc "grpc-timeout" headers :test #'string=)))
+         (timeout-sec (or (and timeout-str (parse-grpc-timeout timeout-str))
+                          -1.0d0))
+         (deadline-time (when (>= timeout-sec 0)
+                          (+ (monotonic-time-seconds) timeout-sec)))
+         (resp-compression (when (and (eq (grpc-server-compression server) :gzip)
+                                      (peer-accepts-gzip-p headers))
+                             :gzip))
+         (call (make-call :connection conn
+                          :stream stream
+                          :method-name path
+                          :deadline-time deadline-time
+                          :compression resp-compression
+                          :is-server-call t
+                          :context *empty-server-context*)))
+    (unless (%grpc-content-type-p (cdr (assoc "content-type" headers :test #'string=)))
+      ;; gRPC over HTTP/2: not a gRPC request, answer at the HTTP level.
+      (ignore-errors
+        (http2-send-headers conn stream '((":status" . "415")) :end-stream t))
+      (free-call-data call)
+      (return-from %on-incoming-h2-stream))
+    (handler-case
+        (let ((md (decode-user-metadata headers)))
+          (when (or md timeout-str)
+            (setf (call-context call)
+                  (make-context :deadline timeout-sec :metadata md))))
+      (grpc-call-error (condition)
+        ;; Malformed -bin metadata fails this call only.
+        (server-send-status call (call-error condition) nil
+                            (call-error-status-message condition))
+        (free-call-data call)
+        (return-from %on-incoming-h2-stream)))
+    (let ((direct-pool nil)
+          (direct-methods nil)
+          (accepted-p nil))
+      (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+        (when (grpc-server-running-p server)
+          (setf accepted-p t)
+          (cond
+            ((and (grpc-server-direct-active-p server)
+                  (or (null (grpc-server-direct-remaining server))
+                      (plusp (grpc-server-direct-remaining server))))
+             (setf direct-pool (grpc-server-direct-pool server)
+                   direct-methods (grpc-server-direct-methods server))
+             (incf (grpc-server-direct-in-flight server))
+             (when (grpc-server-direct-remaining server)
+               (decf (grpc-server-direct-remaining server))
+               (when (zerop (grpc-server-direct-remaining server))
+                 (setf (grpc-server-direct-active-p server) nil))))
+            (t
+             (let ((cell (list call)))
+               (if (grpc-server-calls-tail server)
+                   (setf (cdr (grpc-server-calls-tail server)) cell
+                         (grpc-server-calls-tail server) cell)
+                   (setf (grpc-server-calls-head server) cell
+                         (grpc-server-calls-tail server) cell)))
+             (condvar-notify (grpc-server-call-condvar server))))))
+      (cond
+        ((not accepted-p)
+         (http2-send-rst-stream conn (http2-stream-id stream) +h2-error-refused-stream+)
+         (http2-remove-stream conn (http2-stream-id stream)))
+        (direct-pool
+         (unwind-protect
+              (%submit-server-call direct-pool call direct-methods)
+           (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+             (decf (grpc-server-direct-in-flight server))
+             (when (and (zerop (grpc-server-direct-in-flight server))
+                        (not (grpc-server-direct-active-p server)))
+               (when (eql (grpc-server-direct-remaining server) 0)
+                 (setf (grpc-server-direct-done-p server) t))
+               (condvar-broadcast (grpc-server-direct-done-cv server))))))))))
+
+(defun %serve-accepted-transport (server transport)
+  "Runs the configured server-credentials handshake and HTTP/2 handshake on
+TRANSPORT (already registered in SERVER's pending-transports) and registers the
+resulting connection with SERVER."
+  (let ((conn nil)
+        (active-transport transport)
+        (keep-p nil))
+    (unwind-protect
+         (handler-case
+             (progn
+               (setf active-transport
+                     (server-credentials-handshake
+                      (grpc-server-server-creds server)
+                      transport
+                      :timeout (grpc-server-handshake-timeout server)))
+               (setf conn
+                     (start-http2-server-connection
+                      active-transport
+                      (lambda (c s) (%on-incoming-h2-stream server c s))
+                      :on-close (lambda (c)
+                                  (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+                                    (setf (grpc-server-connections server)
+                                          (delete c (grpc-server-connections server)))))
+                      :handshake-timeout (grpc-server-handshake-timeout server)
+                      :max-concurrent-streams (grpc-server-max-concurrent-streams server)
+                      :max-header-list-size (grpc-server-max-header-list-size server)
+                      :grpc-framing-p t
+                      :max-receive-message-size (grpc-server-max-receive-message-size server))))
+           (error ()
+             (ignore-errors (transport-close active-transport))
+             (unless (eq active-transport transport)
+               (ignore-errors (transport-close transport)))))
+      (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+        (setf (grpc-server-pending-transports server)
+              (delete transport (grpc-server-pending-transports server)))
+        (when conn
+          (cond
+            ;; Its reader already finished; ON-CLOSE has run.
+            ((http2-connection-closed-p conn)
+             (setf keep-p t))
+            ((grpc-server-running-p server)
+             (push conn (grpc-server-connections server))
+             (setf keep-p t))))))
+    (when (and conn (not keep-p))
+      (close-http2-connection conn :send-goaway-p t :wait-p nil))))
+
+(defun %server-accept-loop (server)
+  "Accepts TCP connections on SERVER's listener and spawns HTTP/2 connections."
+  (let ((max-conns (grpc-server-max-concurrent-connections server)))
+    (loop
+      (unless (grpc-server-running-p server)
+        (return))
+      (let ((transport (handler-case
+                           (listener-accept (grpc-server-listener server))
+                         (error () :error))))
+        (cond
+          ;; The listener was closed.
+          ((null transport)
+           (return))
+          ;; accept(2) can fail transiently (out of file descriptors, a
+          ;; connection aborted while queued); keep serving.
+          ((eq transport :error)
+           (unless (grpc-server-running-p server)
+             (return))
+           (sleep 0.05))
+          (t
+           (let ((admitted-p nil))
+             (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+               (when (and (grpc-server-running-p server)
+                          (or (null max-conns)
+                              (< (+ (length (grpc-server-connections server))
+                                    (length (grpc-server-pending-transports server)))
+                                 max-conns)))
+                 (push transport (grpc-server-pending-transports server))
+                 (setf admitted-p t)))
+             (if admitted-p
+                 (handler-case
+                     (bordeaux-threads:make-thread
+                      (lambda () (%serve-accepted-transport server transport))
+                      :name "cl-gRPC Server Handshake")
+                   (error ()
+                     (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+                       (setf (grpc-server-pending-transports server)
+                             (delete transport (grpc-server-pending-transports server))))
+                     (ignore-errors (transport-close transport))
+                     (sleep 0.05)))
+                 (ignore-errors (transport-close transport))))))))))
+
+(defun start-grpc-server-instance (address &key (server-creds :insecure)
+                                           (compression *default-compression*))
+  "Binds a TCP or Unix listener on ADDRESS, starts its acceptor thread, and
+returns a GRPC-SERVER."
+  (unless (server-credentials-valid-p server-creds)
+    (error "Unsupported cl-grpc server credentials ~S." server-creds))
+  (let* ((listener (make-tcp-listener address))
+         (server (%make-grpc-server
+                  :address address
+                  :listener listener
+                  :server-creds server-creds
+                  :compression (normalize-compression compression)
+                  :handshake-timeout *handshake-timeout*
+                  :max-concurrent-streams *max-concurrent-streams*
+                  :max-concurrent-connections *max-concurrent-connections*
+                  :max-header-list-size *max-header-list-size*
+                  :max-receive-message-size *max-receive-message-size*)))
+    (setf (grpc-server-accept-thread server)
+          (bordeaux-threads:make-thread
+           (lambda () (%server-accept-loop server))
+           :name (format nil "cl-gRPC Accept (~A)" address)))
+    server))
+
+(defun stop-grpc-server (server)
+  "Stops SERVER, closes its listener and active HTTP/2 connections, and wakes dispatchers."
+  (let ((conns nil)
+        (pending nil)
+        (accept-thread nil))
+    (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+      (setf (grpc-server-running-p server) nil
+            conns (grpc-server-connections server)
+            (grpc-server-connections server) nil
+            pending (grpc-server-pending-transports server)
+            (grpc-server-pending-transports server) nil
+            accept-thread (grpc-server-accept-thread server))
+      (condvar-broadcast (grpc-server-call-condvar server))
+      (condvar-broadcast (grpc-server-direct-done-cv server)))
+    (listener-close (grpc-server-listener server))
+    (when (and accept-thread
+               (not (eq accept-thread (bordeaux-threads:current-thread)))
+               (bordeaux-threads:thread-alive-p accept-thread))
+      (ignore-errors (bordeaux-threads:join-thread accept-thread)))
+    ;; Unblocks handshakes still waiting for a client preface.
+    (dolist (transport pending)
+      (ignore-errors (transport-close transport)))
+    (dolist (conn conns)
+      (close-http2-connection conn :send-goaway-p t :wait-p t)))
+  t)
+
+(defun run-grpc-server (address methods
+                        &key
+                        (server-creds (grpc-insecure-server-credentials-create))
+                        (compression *default-compression*)
+                        (cq nil)
+                        (num-threads *default-thread-pool-size*)
+                        (num-acceptors 1)
+                        (thread-pool :default)
+                        (dispatch-requests #'dispatch-requests))
+  "Starts a pure-Lisp HTTP/2 gRPC server on ADDRESS serving METHODS.
+Matches the package grpc RUN-GRPC-SERVER interface. Supports insecure
+(plaintext h2c) credentials by default plus any credentials specializing
+SERVER-CREDENTIALS-VALID-P and SERVER-CREDENTIALS-HANDSHAKE; unsupported
+SERVER-CREDS signal an error rather than silently serving without transport
+security."
+  (declare (ignore cq))
+  (unless (server-credentials-valid-p server-creds)
+    (error "Unsupported cl-grpc server credentials ~S."
+           server-creds))
+  (let ((comp (normalize-compression compression)))
+    (multiple-value-bind (worker-pool owns-pool-p)
+        (resolve-server-thread-pool thread-pool num-threads)
+      (let* ((server (start-grpc-server-instance address
+                                                 :server-creds server-creds
+                                                 :compression comp))
+             (threads nil))
+      (unwind-protect
+           (progn
+             (dotimes (i num-acceptors)
+               (push
+                (bordeaux-threads:make-thread
+                 (lambda ()
+                   (let ((*server-thread-pool* worker-pool))
+                     (funcall dispatch-requests methods server)))
+                 :name (format nil "Dispatch Request Thread ~D" i))
+                threads))
+             (dolist (thread threads)
+               (bordeaux-threads:join-thread thread))
+             (when worker-pool
+               (if owns-pool-p
+                   (shutdown-thread-pool worker-pool :wait-p t)
+                   (wait-for-thread-pool worker-pool))))
+        (stop-grpc-server server)
+        (dolist (thread threads)
+          (when (bordeaux-threads:thread-alive-p thread)
+            (ignore-errors (bordeaux-threads:join-thread thread))))
+        (when owns-pool-p
+          (shutdown-thread-pool worker-pool :wait-p t)))))))

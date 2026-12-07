@@ -18,6 +18,8 @@ SSL, and insecure channels.
 
 Support for implementing gRPC servers is fully supported, including unary and streaming services.
 
+A pure Common Lisp HTTP/2 implementation with zero gRPC C-core or CFFI dependencies is also available as ASDF system `:grpc/pure-lisp` (package `#:cl-grpc`); see [pure_lisp/README.md](pure_lisp/README.md).
+
 ## Usage
 
 To create a client, a channel must first be created. Depending on the expected

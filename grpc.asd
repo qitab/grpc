@@ -53,3 +53,45 @@
                  (:file "cl-protobuf-integration-test"))))
   :perform (test-op (o c)
                     (uiop:symbol-call '#:grpc.test '#:run-all)))
+
+(defsystem :grpc/pure-lisp
+  :author "Jonathan Godbout <jgodbout@google.com>"
+  :version (:read-file-form "version.sexp")
+  :description "Pure Common Lisp gRPC over HTTP/2 implementation (no gRPC C core)"
+  :license "MIT"
+  :depends-on (:cl-protobufs :bordeaux-threads #+sbcl :sb-bsd-sockets)
+  :serial t
+  :pathname "pure_lisp/"
+  :in-order-to ((test-op (test-op :grpc/pure-lisp-tests)))
+  :components ((:file "package")
+               (:file "util")
+               (:file "gzip")
+               (:file "thread-pool")
+               (:file "hpack")
+               (:file "transport")
+               (:file "framing")
+               (:file "http2")
+               (:file "client")
+               (:file "server")
+               (:file "protobuf-integration")))
+
+(defsystem :grpc/pure-lisp-tests
+  :author "Jonathan Godbout <jgodbout@google.com>"
+  :version (:read-file-form "version.sexp")
+  :description "Unit and integration tests for pure Common Lisp gRPC (grpc/pure-lisp)"
+  :license "MIT"
+  :defsystem-depends-on (:cl-protobufs.asdf)
+  :depends-on (:grpc/pure-lisp :clunit2 :flexi-streams :bordeaux-threads)
+  :serial t
+  :pathname "pure_lisp/tests/"
+  :components
+  ((:file "pkgdcl")
+   (:file "root-suite")
+   (:file "hpack-test")
+   (:file "http2-test")
+   #+sbcl (:file "integration-test")
+   (:protobuf-source-file "test")
+   (:file "unit-test")
+   #+sbcl (:file "cl-protobuf-integration-test"))
+  :perform (test-op (o c)
+                    (uiop:symbol-call '#:cl-grpc.test '#:run-all)))

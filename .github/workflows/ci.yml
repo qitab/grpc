@@ -206,6 +206,23 @@ jobs:
           fi
           grep -q "ok" report
 
+      - name: Load and run pure-Lisp tests
+        run: |
+          export PATH="$PATH:$GITHUB_WORKSPACE/quicklisp/local-projects/cl-protobufs/protoc/"
+          rm -f pure-lisp-report
+          if [ "${{ matrix.lisp }}" = "ccl" ]; then
+            ./ccl/lx86cl64 --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(asdf:load-system :grpc/pure-lisp)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp)' >> pure-lisp-report
+          else
+            sbcl --noinform --non-interactive --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(asdf:load-system :grpc/pure-lisp)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp)' >> pure-lisp-report
+          fi
+          test -f pure-lisp-report
+          cat pure-lisp-report
+          if grep -q "not ok" pure-lisp-report; then
+            echo "Test failure detected in pure-lisp-report!"
+            exit 1
+          fi
+          grep -q "ok" pure-lisp-report
+
       - name: Run example client/server integration tests
         if: matrix.lisp == 'sbcl'
         run: |
