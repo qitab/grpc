@@ -440,6 +440,18 @@ handshake) a server accepts at once, or NIL for no limit.")
   "Seconds a server waits for the HTTP/2 client connection preface before
 dropping an accepted connection, or NIL to wait forever.")
 
+(defvar *write-timeout* nil
+  "Default write timeout in seconds for HTTP/2 transport writes, or NIL for no
+default timeout.")
+
+(defvar *current-call* nil
+  "Dynamically bound to the active server CALL while an RPC handler executes.")
+
+(defvar *propagate-context* t
+  "When non-nil, client calls initiated while *CURRENT-CALL* is bound
+automatically inherit remaining deadline and parent cancellation unless opted
+out via (MAKE-CONTEXT :PROPAGATE NIL).")
+
 (defvar *default-compression* nil
   "Default outgoing gRPC message compression algorithm: NIL or :IDENTITY for
 uncompressed messages, or :GZIP for RFC 1952 gzip compression.")
@@ -604,7 +616,8 @@ handlers and asynchronous client calls."
 (defstruct context
   (deadline -1.0d0 :type number)
   (metadata nil :type list)
-  (compression nil :type (or null keyword)))
+  (compression nil :type (or null keyword))
+  (propagate t :type boolean))
 
 (defstruct method-details
   (name "" :type string)

@@ -89,10 +89,15 @@ cl-protobufs method-descriptor METHOD."
   (send-message call (proto:serialize-to-bytes message)))
 
 (defmethod stream-send ((call client-proto-call) message)
-  (when (call-client-stream-closed-p call)
-    (error 'proto-call-error :call-error "Tried to send message on closed stream"))
-  (when (call-call-cleaned-up-p call)
-    (error 'proto-call-error :call-error "Tried to send message with call cleaned up."))
+  (let ((closed-p nil)
+        (cleaned-up-p nil))
+    (bordeaux-threads:with-lock-held ((call-lock call))
+      (setf closed-p (call-client-stream-closed-p call)
+            cleaned-up-p (call-call-cleaned-up-p call)))
+    (when closed-p
+      (error 'proto-call-error :call-error "Tried to send message on closed stream"))
+    (when cleaned-up-p
+      (error 'proto-call-error :call-error "Tried to send message with call cleaned up.")))
   (when (and (not (call-client-stream-p call))
              (call-initial-message-sent-p call))
     (error 'proto-call-error
@@ -117,7 +122,8 @@ cl-protobufs method-descriptor METHOD."
        (concatenate-byte-vectors messages)))))
 
 (defmethod stream-receive ((call client-proto-call))
-  (when (call-call-cleaned-up-p call)
+  (when (bordeaux-threads:with-lock-held ((call-lock call))
+          (call-call-cleaned-up-p call))
     (error 'proto-call-error
            :call-error "Tried to receive message with call cleaned up."))
   (unless (call-initial-message-sent-p call)
@@ -136,7 +142,8 @@ cl-protobufs method-descriptor METHOD."
   (:documentation "Half-closes streaming CALL (client or server)."))
 
 (defmethod stream-close ((call server-proto-call))
-  (setf (call-client-stream-closed-p call) t)
+  (bordeaux-threads:with-lock-held ((call-lock call))
+    (setf (call-client-stream-closed-p call) t))
   (server-recv-close call))
 
 (defmethod stream-close ((call client-proto-call))
@@ -146,7 +153,8 @@ cl-protobufs method-descriptor METHOD."
   (:documentation "Cleans up client streaming CALL."))
 
 (defmethod stream-cleanup ((call client-proto-call))
-  (unless (call-client-stream-closed-p call)
+  (unless (bordeaux-threads:with-lock-held ((call-lock call))
+            (call-client-stream-closed-p call))
     (error 'proto-call-error
            :call-error "Tried to cleanup call before closing the call."))
   (free-call-data call))
@@ -170,22 +178,26 @@ cl-protobufs method-descriptor METHOD."
          (context (make-context :metadata metadata
                                 :deadline (or timeout -1)
                                 :compression compression))
-         (base-call (start-grpc-call channel qualified-method-name context)))
-    (make-client-proto-call
-     :channel (call-channel base-call)
-     :connection (call-connection base-call)
-     :stream (call-stream base-call)
-     :method-name (call-method-name base-call)
-     :recv-buffer (call-recv-buffer base-call)
-     :deadline-time (call-deadline-time base-call)
-     :compression (call-compression base-call)
-     :context (call-context base-call)
-     :initial-metadata-sent-p (call-initial-metadata-sent-p base-call)
-     :server-stream-p (proto:proto-output-streaming-p method)
-     :client-stream-p (proto:proto-input-streaming-p method)
-     :input-type (proto:proto-input-type method)
-     :output-type (proto:proto-output-type method)
-     :is-server-call nil)))
+         (base-call (start-grpc-call channel qualified-method-name context))
+         (pcall (make-client-proto-call
+                 :lock (call-lock base-call)
+                 :channel (call-channel base-call)
+                 :connection (call-connection base-call)
+                 :stream (call-stream base-call)
+                 :stream-generation (call-stream-generation base-call)
+                 :method-name (call-method-name base-call)
+                 :recv-buffer (call-recv-buffer base-call)
+                 :deadline-time (call-deadline-time base-call)
+                 :compression (call-compression base-call)
+                 :context (call-context base-call)
+                 :initial-metadata-sent-p (call-initial-metadata-sent-p base-call)
+                 :server-stream-p (proto:proto-output-streaming-p method)
+                 :client-stream-p (proto:proto-input-streaming-p method)
+                 :input-type (proto:proto-input-type method)
+                 :output-type (proto:proto-output-type method)
+                 :is-server-call nil)))
+    (%transfer-parent-cancel-listener base-call pcall)
+    pcall))
 
 (defmethod handle-client-stream-call ((type (eql :send))
                                       &key channel method request call timeout metadata compression)
@@ -238,7 +250,12 @@ cl-protobufs method-descriptor METHOD."
                               (num-threads *default-thread-pool-size*)
                               (num-acceptors 1)
                               (thread-pool :default)
-                              (dispatch-requests #'dispatch-requests))
+                              (dispatch-requests #'dispatch-requests)
+                              keepalive-time
+                              (keepalive-timeout 20)
+                              (keepalive-permit-without-calls t)
+                              idle-timeout
+                              (write-timeout *write-timeout*))
   "Starts a pure-Lisp gRPC server for cl-protobufs service SERVICE-NAME on ADDRESS."
   (let* ((service (proto:find-service-descriptor service-name))
          (method-details-list nil))
@@ -248,8 +265,10 @@ cl-protobufs method-descriptor METHOD."
             (m method))
         (flet ((wrap-server-call (call)
                  (make-server-proto-call
+                  :lock (call-lock call)
                   :connection (call-connection call)
                   :stream (call-stream call)
+                  :stream-generation (call-stream-generation call)
                   :method-name (call-method-name call)
                   :recv-buffer (call-recv-buffer call)
                   :deadline-time (call-deadline-time call)
@@ -260,7 +279,35 @@ cl-protobufs method-descriptor METHOD."
                   :output-type (proto:proto-output-type m)
                   :is-server-call t
                   :context (call-context call)
-                  :initial-metadata-sent-p (call-initial-metadata-sent-p call))))
+                  :initial-metadata-sent-p (call-initial-metadata-sent-p call)))
+               (finish-wrapped-call (call pcall)
+                 (let ((stream nil)
+                       (stream-gen 0)
+                       (stream-failed-p nil))
+                   (bordeaux-threads:with-lock-held ((call-lock call))
+                     (setf stream (call-stream pcall)
+                           stream-gen (call-stream-generation pcall)))
+                   (when stream
+                     (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
+                       (when (and (= (http2-stream-generation stream) stream-gen)
+                                  (or (http2-stream-rst-error-code stream)
+                                      (http2-stream-closed-error stream)))
+                         (setf stream-failed-p t))))
+                   (bordeaux-threads:with-lock-held ((call-lock call))
+                     (when (call-locally-cancelled-p pcall)
+                       (setf (call-locally-cancelled-p call) t))
+                     (when (call-call-cleaned-up-p pcall)
+                       (setf (call-call-cleaned-up-p call) t))
+                     (when stream-failed-p
+                       (setf (call-locally-cancelled-p pcall) t))
+                     (setf (call-initial-metadata-sent-p call)
+                           (call-initial-metadata-sent-p pcall)
+                           (call-server-send-status-p call)
+                           (call-server-send-status-p pcall)
+                           (call-trailing-metadata call)
+                           (call-trailing-metadata pcall)
+                           (call-stream pcall) nil
+                           (call-call-cleaned-up-p pcall) t)))))
           (push
            (make-method-details
             :name (get-qualified-method-name m)
@@ -279,24 +326,16 @@ cl-protobufs method-descriptor METHOD."
                          ;; reach this backend even if another one owns the
                          ;; global cl-protobufs hooks.
                          (with-cl-protobufs-rpc
-                           (funcall (proto:proto-server-stub m) pcall))
-                      (setf (call-initial-metadata-sent-p call)
-                            (call-initial-metadata-sent-p pcall)
-                            (call-server-send-status-p call)
-                            (call-server-send-status-p pcall)
-                            (call-trailing-metadata call)
-                            (call-trailing-metadata pcall)))))
+                           (let ((*current-call* pcall))
+                             (funcall (proto:proto-server-stub m) pcall)))
+                      (finish-wrapped-call call pcall))))
                 (lambda (message call)
                   (let ((pcall (wrap-server-call call)))
                     (unwind-protect
                          (with-cl-protobufs-rpc
-                           (funcall (proto:proto-server-stub m) message pcall))
-                      (setf (call-initial-metadata-sent-p call)
-                            (call-initial-metadata-sent-p pcall)
-                            (call-server-send-status-p call)
-                            (call-server-send-status-p pcall)
-                            (call-trailing-metadata call)
-                            (call-trailing-metadata pcall))))))
+                           (let ((*current-call* pcall))
+                             (funcall (proto:proto-server-stub m) message pcall)))
+                      (finish-wrapped-call call pcall)))))
             :input-streaming-p istream-p
             :output-streaming-p ostream-p)
            method-details-list))))
@@ -307,4 +346,9 @@ cl-protobufs method-descriptor METHOD."
                      :num-threads num-threads
                      :num-acceptors num-acceptors
                      :thread-pool thread-pool
-                     :dispatch-requests dispatch-requests)))
+                     :dispatch-requests dispatch-requests
+                     :keepalive-time keepalive-time
+                     :keepalive-timeout keepalive-timeout
+                     :keepalive-permit-without-calls keepalive-permit-without-calls
+                     :idle-timeout idle-timeout
+                     :write-timeout write-timeout)))

@@ -1110,3 +1110,984 @@ on a stream that already recorded a grpc-msg-error."
                                      :end-stream t)
            (assert-true (bordeaux-threads:join-thread waiter)))))
      :grpc-framing-p t)))
+
+;;; Connection Lifecycle, Concurrency, Cancellation, & Graceful Shutdown Tests
+
+(deftest test-keepalive-ping-and-timeout (http2-suite)
+  "Verify HTTP/2 keepalive keeps live connections healthy, closes dead
+connections on PING timeout, and respects keepalive-permit-without-calls."
+  ;; 1. Live peer: connection stays healthy across multiple keepalive intervals.
+  (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((client-conn nil)
+          (server-conn nil))
+      (unwind-protect
+           (let ((srv-thread
+                   (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf server-conn
+                            (cl-grpc::start-http2-server-connection
+                             server-tr
+                             (lambda (conn stream)
+                               (bordeaux-threads:make-thread
+                                (lambda () (ignore-errors (respond conn stream "alive")))))))))))
+             (setf client-conn
+                   (cl-grpc::start-http2-client-connection
+                    client-tr
+                    :keepalive-time 0.05d0
+                    :keepalive-timeout 0.25d0
+                    :keepalive-permit-without-calls t))
+             (bordeaux-threads:join-thread srv-thread)
+             (sleep 0.22)
+             (assert-false (cl-grpc::http2-connection-closed-p client-conn))
+             (assert-true (>= (cl-grpc::http2-connection-keepalive-ping-counter client-conn) 1))
+             (let* ((call (open-call client-conn *request-headers*))
+                    (msg (cl-grpc::receive-message call)))
+               (cl-grpc:check-server-status call)
+               (assert-equal "alive" (cl-grpc::utf8-to-string (car msg)))))
+        (when client-conn
+          (cl-grpc::close-http2-connection client-conn :send-goaway-p nil :wait-p t))
+        (when server-conn
+          (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t)))))
+  ;; 2. Silent/dead peer with keepalive-permit-without-calls T -> closes on timeout.
+  (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((client-conn nil))
+      (unwind-protect
+           (progn
+             (setf client-conn
+                   (cl-grpc::start-http2-client-connection
+                    client-tr
+                    :keepalive-time 0.05d0
+                    :keepalive-timeout 0.08d0
+                    :keepalive-permit-without-calls t))
+             (loop repeat 100
+                   until (cl-grpc::http2-connection-closed-p client-conn)
+                   do (sleep 0.01))
+             (assert-true (cl-grpc::http2-connection-closed-p client-conn))
+             (assert-true (cl-grpc::http2-connection-close-error client-conn)))
+        (when client-conn
+          (cl-grpc::close-http2-connection client-conn :send-goaway-p nil :wait-p t))
+        (cl-grpc:transport-close server-tr))))
+  ;; 3. Silent peer with keepalive-permit-without-calls NIL -> stays open while
+  ;;    idle (0 streams), then closes on timeout once a stream is open.
+  (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((client-conn nil))
+      (unwind-protect
+           (progn
+             (setf client-conn
+                   (cl-grpc::start-http2-client-connection
+                    client-tr
+                    :keepalive-time 0.05d0
+                    :keepalive-timeout 0.08d0
+                    :keepalive-permit-without-calls nil))
+             (sleep 0.22)
+             (assert-false (cl-grpc::http2-connection-closed-p client-conn))
+             (assert-eql 0 (cl-grpc::http2-connection-keepalive-ping-counter client-conn))
+             ;; Opening an active stream activates keepalive PINGs.
+             (let ((call (open-call client-conn *request-headers*)))
+               (assert-eql :grpc-status-unavailable
+                           (status-of (lambda () (cl-grpc:check-server-status call))))
+               (assert-true (cl-grpc::http2-connection-closed-p client-conn))))
+        (when client-conn
+          (cl-grpc::close-http2-connection client-conn :send-goaway-p nil :wait-p t))
+        (cl-grpc:transport-close server-tr)))))
+
+(deftest test-channel-idle-timeout-and-reconnect (http2-suite)
+  "Verify idle-timeout closes an idle channel connection cleanly while keeping
+the channel open for transparent reconnect on the next RPC, and verify
+server-side idle-timeout closes idle client connections."
+  (let ((server-conns nil)
+        (server-threads nil)
+        (connect-count 0)
+        (lock (bordeaux-threads:make-lock "idle-test-lock")))
+    (flet ((connect (addr)
+             (declare (ignore addr))
+             (multiple-value-bind (c-tr s-tr) (cl-grpc::make-pipe-transport-pair)
+               (let ((num (bordeaux-threads:with-lock-held (lock) (incf connect-count))))
+                 (let ((th (bordeaux-threads:make-thread
+                            (lambda ()
+                              (ignore-errors
+                                (let ((sc (cl-grpc::start-http2-server-connection
+                                           s-tr
+                                           (lambda (conn stream)
+                                             (bordeaux-threads:make-thread
+                                              (lambda ()
+                                                (ignore-errors
+                                                  (respond conn stream (format nil "c~D" num)))))))))
+                                  (bordeaux-threads:with-lock-held (lock)
+                                    (push sc server-conns))))))))
+                   (bordeaux-threads:with-lock-held (lock)
+                     (push th server-threads))))
+               c-tr)))
+      (let ((ch (cl-grpc:make-channel "pipe:0"
+                                      :transport-factory #'connect
+                                      :idle-timeout 0.12d0)))
+        (unwind-protect
+             (progn
+               (let ((r1 (cl-grpc:grpc-call ch "/t/Idle"
+                                            (cl-grpc::string-to-utf8 "1") nil nil nil)))
+                 (assert-equal "c1" (cl-grpc::utf8-to-string (car r1))))
+               (let ((conn1 (cl-grpc::channel-connection ch)))
+                 (assert-true conn1)
+                 (loop repeat 100
+                       until (cl-grpc::http2-connection-closed-p conn1)
+                       do (sleep 0.01))
+                 (assert-true (cl-grpc::http2-connection-closed-p conn1))
+                 (assert-false (cl-grpc::channel-closed-p ch)))
+               ;; Next RPC lazily reconnects on a fresh connection.
+               (let ((r2 (cl-grpc:grpc-call ch "/t/Idle"
+                                            (cl-grpc::string-to-utf8 "2") nil nil nil)))
+                 (assert-equal "c2" (cl-grpc::utf8-to-string (car r2))))
+               (assert-eql 2 connect-count))
+          (cl-grpc:close-channel ch)
+          (dolist (th server-threads)
+            (ignore-errors (bordeaux-threads:join-thread th)))
+          (dolist (sc server-conns)
+            (when sc
+              (cl-grpc::close-http2-connection sc :send-goaway-p nil :wait-p t)))))))
+  ;; Server-side idle-timeout closes an idle connection with GOAWAY.
+  (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((client-conn nil)
+          (server-conn nil))
+      (unwind-protect
+           (let ((srv-thread
+                   (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf server-conn
+                            (cl-grpc::start-http2-server-connection
+                             server-tr (lambda (c s) (declare (ignore c s)))
+                             :idle-timeout 0.10d0))))))
+             (setf client-conn (cl-grpc::start-http2-client-connection client-tr))
+             (bordeaux-threads:join-thread srv-thread)
+             (loop repeat 100
+                   until (and (cl-grpc::http2-connection-closed-p server-conn)
+                              (cl-grpc::http2-connection-closed-p client-conn))
+                   do (sleep 0.01))
+             (assert-true (cl-grpc::http2-connection-closed-p server-conn))
+             (assert-true (cl-grpc::http2-connection-goaway-received-p client-conn)))
+        (when client-conn
+          (cl-grpc::close-http2-connection client-conn :send-goaway-p nil :wait-p t))
+        (when server-conn
+          (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t)))))
+  ;; 3. Idle-timeout boundary race: RPCs opened right as idle-timeout fires must
+  ;;    either keep the existing connection alive or transparently reconnect,
+  ;;    never failing due to a TOCTOU idle close.
+  (let ((server-conns nil)
+        (server-threads nil)
+        (lock (bordeaux-threads:make-lock "idle-race-lock")))
+    (flet ((connect (addr)
+             (declare (ignore addr))
+             (multiple-value-bind (c-tr s-tr) (cl-grpc::make-pipe-transport-pair)
+               (let ((th (bordeaux-threads:make-thread
+                          (lambda ()
+                            (ignore-errors
+                              (let ((sc (cl-grpc::start-http2-server-connection
+                                         s-tr
+                                         (lambda (conn stream)
+                                           (bordeaux-threads:make-thread
+                                            (lambda ()
+                                              (sleep 0.015)
+                                              (ignore-errors (respond conn stream "ok"))))))))
+                                (bordeaux-threads:with-lock-held (lock)
+                                  (push sc server-conns))))))))
+                 (bordeaux-threads:with-lock-held (lock)
+                   (push th server-threads)))
+               c-tr)))
+      (let ((ch (cl-grpc:make-channel "pipe:0"
+                                      :transport-factory #'connect
+                                      :idle-timeout 0.03d0)))
+        (unwind-protect
+             (progn
+               (loop for i below 20
+                     do (let ((res (cl-grpc:grpc-call ch "/t/IdleRace"
+                                                      (cl-grpc::string-to-utf8 "ping")
+                                                      nil nil nil)))
+                          (assert-equal "ok" (cl-grpc::utf8-to-string (car res))))
+                        ;; Pause near the 30ms idle boundary to stress the close race.
+                        (sleep (+ 0.022 (* 0.003 (mod i 5)))))
+               ;; Also verify idle-closing-p immediately makes a connection non-accepting.
+               (let ((conn (cl-grpc::ensure-channel-connection ch)))
+                 (setf (cl-grpc::http2-connection-idle-closing-p conn) t)
+                 (assert-false (cl-grpc::http2-connection-accepting-streams-p conn))
+                 (assert-eql :grpc-status-unavailable
+                             (status-of (lambda ()
+                                          (cl-grpc::http2-open-stream conn *request-headers*))))))
+          (cl-grpc:close-channel ch)
+          (dolist (th server-threads)
+            (ignore-errors (bordeaux-threads:join-thread th)))
+          (dolist (sc server-conns)
+            (when sc
+              (cl-grpc::close-http2-connection sc :send-goaway-p nil :wait-p t))))))))
+
+(deftest test-single-flight-connect-and-nonblocking-close (http2-suite)
+  "Verify concurrent callers coalesce into one in-flight connect, close-channel
+does not stall on a slow connect, and coalesced waiters honor deadlines."
+  ;; 1. Single-flight coalescing across 5 concurrent callers + deadline waiter.
+  (let ((entered (bordeaux-threads:make-semaphore))
+        (release (bordeaux-threads:make-semaphore))
+        (lock (bordeaux-threads:make-lock "sf-test-lock"))
+        (connect-calls 0)
+        (server-init-thread nil)
+        (server-conn nil))
+    (flet ((slow-factory (addr)
+             (declare (ignore addr))
+             (bordeaux-threads:with-lock-held (lock) (incf connect-calls))
+             (bordeaux-threads:signal-semaphore entered)
+             (bordeaux-threads:wait-on-semaphore release)
+             (multiple-value-bind (c-tr s-tr) (cl-grpc::make-pipe-transport-pair)
+               (setf server-init-thread
+                     (bordeaux-threads:make-thread
+                      (lambda ()
+                        (ignore-errors
+                          (setf server-conn
+                                (cl-grpc::start-http2-server-connection
+                                 s-tr (lambda (c s) (declare (ignore c s)))))))))
+               c-tr)))
+      (let ((ch (cl-grpc:make-channel "pipe:0" :transport-factory #'slow-factory)))
+        (unwind-protect
+             (let* ((results (make-array 5 :initial-element nil))
+                    (threads
+                      (loop for i below 5
+                            collect
+                            (let ((idx i))
+                              (bordeaux-threads:make-thread
+                               (lambda ()
+                                 (setf (aref results idx)
+                                       (cl-grpc::ensure-channel-connection ch))))))))
+               (bordeaux-threads:wait-on-semaphore entered)
+               ;; Another caller with a short deadline fails promptly while connect is in flight.
+               (assert-eql :grpc-status-deadline-exceeded
+                           (status-of
+                            (lambda ()
+                              (cl-grpc::ensure-channel-connection
+                               ch :deadline (+ (cl-grpc::monotonic-time-seconds) 0.05d0)))))
+               (bordeaux-threads:signal-semaphore release)
+               (dolist (th threads)
+                 (bordeaux-threads:join-thread th))
+               (when server-init-thread
+                 (bordeaux-threads:join-thread server-init-thread)
+                 (setf server-init-thread nil))
+               (assert-eql 1 connect-calls)
+               (let ((first-conn (aref results 0)))
+                 (assert-true first-conn)
+                 (dotimes (i 5)
+                   (assert-eq first-conn (aref results i)))))
+          (bordeaux-threads:signal-semaphore release)
+          (cl-grpc:close-channel ch)
+          (when server-init-thread
+            (ignore-errors (bordeaux-threads:join-thread server-init-thread)))
+          (when server-conn
+            (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))))))
+  ;; 2. close-channel returns immediately while a connect is blocked, and
+  ;;    cleans up the late transport when the connect unblocks.
+  (let ((entered (bordeaux-threads:make-semaphore))
+        (release (bordeaux-threads:make-semaphore))
+        (late-tr nil))
+    (flet ((blocked-factory (addr)
+             (declare (ignore addr))
+             (bordeaux-threads:signal-semaphore entered)
+             (bordeaux-threads:wait-on-semaphore release)
+             (multiple-value-bind (c-tr s-tr) (cl-grpc::make-pipe-transport-pair)
+               (declare (ignore s-tr))
+               (setf late-tr c-tr)
+               c-tr)))
+      (let* ((ch (cl-grpc:make-channel "pipe:0" :transport-factory #'blocked-factory))
+             (caller-status nil)
+             (caller (bordeaux-threads:make-thread
+                      (lambda ()
+                        (setf caller-status
+                              (status-of (lambda () (cl-grpc::ensure-channel-connection ch))))))))
+        (bordeaux-threads:wait-on-semaphore entered)
+        (let ((t0 (cl-grpc::monotonic-time-seconds)))
+          (cl-grpc:close-channel ch)
+          (assert-true (< (- (cl-grpc::monotonic-time-seconds) t0) 0.5d0)))
+        (bordeaux-threads:signal-semaphore release)
+        (bordeaux-threads:join-thread caller)
+        (assert-eql :grpc-status-unavailable caller-status)
+        (assert-true late-tr)
+        (assert-false (cl-grpc:transport-open-p late-tr))))))
+
+(defvar *block-write-this-thread* nil
+  "When non-nil on the current thread, BLOCKING-WRITE-TRANSPORT blocks the next
+write issued by this thread (ignoring background ctrl-writer flushes).")
+
+(defclass blocking-write-transport (cl-grpc:transport)
+  ((inner :initarg :inner :reader bwt-inner)
+   (block-p :initform nil :accessor bwt-block-p)
+   (entered :initform (bordeaux-threads:make-semaphore) :reader bwt-entered)
+   (release :initform (bordeaux-threads:make-semaphore) :reader bwt-release)))
+
+(defmethod cl-grpc:transport-open-p ((tr blocking-write-transport))
+  (cl-grpc:transport-open-p (bwt-inner tr)))
+
+(defmethod cl-grpc:transport-peer-address ((tr blocking-write-transport))
+  (cl-grpc:transport-peer-address (bwt-inner tr)))
+
+(defmethod cl-grpc:transport-close ((tr blocking-write-transport))
+  (setf (bwt-block-p tr) nil)
+  (bordeaux-threads:signal-semaphore (bwt-release tr))
+  (cl-grpc:transport-close (bwt-inner tr)))
+
+(defmethod cl-grpc:transport-read-exact ((tr blocking-write-transport) buffer
+                                         &key (start 0) (end (length buffer)) timeout)
+  (cl-grpc:transport-read-exact (bwt-inner tr) buffer :start start :end end :timeout timeout))
+
+(defmethod cl-grpc:transport-write-all ((tr blocking-write-transport) buffer
+                                        &key (start 0) (end (length buffer)) timeout)
+  (when (and (bwt-block-p tr) *block-write-this-thread*)
+    (setf (bwt-block-p tr) nil)
+    (bordeaux-threads:signal-semaphore (bwt-entered tr))
+    (bordeaux-threads:wait-on-semaphore (bwt-release tr)))
+  (cl-grpc:transport-write-all (bwt-inner tr) buffer :start start :end end :timeout timeout))
+
+(deftest test-reader-never-deadlocks-on-write-lock (http2-suite)
+  "Verify the HTTP/2 reader thread continues processing incoming SETTINGS, PING,
+and response frames without deadlocking while a writer thread holds write-lock
+inside a blocked transport-write-all."
+  (multiple-value-bind (raw-c server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((client-tr (make-instance 'blocking-write-transport :inner raw-c))
+          (client-conn nil)
+          (server-conn nil)
+          (server-stream nil)
+          (stream-ready (bordeaux-threads:make-semaphore)))
+      (unwind-protect
+           (let ((srv-thread
+                   (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf server-conn
+                            (cl-grpc::start-http2-server-connection
+                             server-tr
+                             (lambda (conn stream)
+                               (declare (ignore conn))
+                               (setf server-stream stream)
+                               (bordeaux-threads:signal-semaphore stream-ready))))))))
+             (setf client-conn (cl-grpc::start-http2-client-connection client-tr))
+             (bordeaux-threads:join-thread srv-thread)
+             (let* ((stream (cl-grpc::http2-open-stream client-conn *request-headers*))
+                    (call (cl-grpc::make-call :connection client-conn :stream stream))
+                    (writer-err nil))
+               (bordeaux-threads:wait-on-semaphore stream-ready)
+               ;; Arm blocking write so the writer thread (and not ctrl-writer)
+               ;; holds write-lock indefinitely.
+               (setf (bwt-block-p client-tr) t)
+               (let ((writer
+                       (bordeaux-threads:make-thread
+                        (lambda ()
+                          (handler-case
+                              (let ((*block-write-this-thread* t))
+                                (cl-grpc::http2-send-data
+                                 client-conn stream (cl-grpc::make-octet-vector 16)
+                                 :end-stream t))
+                            (error (e)
+                              (setf writer-err e)))))))
+                 (bordeaux-threads:wait-on-semaphore (bwt-entered client-tr))
+                 ;; While client write-lock is held, server sends SETTINGS, PING, and full response.
+                 (cl-grpc::http2-send-settings
+                  server-conn (list (cons cl-grpc::+h2-setting-max-concurrent-streams+ 128)))
+                 (cl-grpc::http2-send-ping
+                  server-conn (make-array 8 :element-type 'cl-grpc::octet
+                                            :initial-contents '(9 8 7 6 5 4 3 2)))
+                 (cl-grpc::http2-send-headers server-conn server-stream *response-headers*)
+                 (cl-grpc::http2-send-data
+                  server-conn server-stream
+                  (cl-grpc::grpc-encode-message (cl-grpc::string-to-utf8 "no-deadlock")))
+                 (cl-grpc::http2-send-headers
+                  server-conn server-stream '(("grpc-status" . "0")) :end-stream t)
+                 ;; Client reader MUST deliver the response while writer still holds write-lock!
+                 (let ((msg (cl-grpc::receive-message call)))
+                   (cl-grpc:check-server-status call)
+                   (assert-equal "no-deadlock" (cl-grpc::utf8-to-string (car msg))))
+                 ;; Release blocked writer and verify clean completion.
+                 (bordeaux-threads:signal-semaphore (bwt-release client-tr))
+                 (bordeaux-threads:join-thread writer)
+                 (assert-false writer-err))))
+        (when client-conn
+          (cl-grpc::close-http2-connection client-conn :send-goaway-p nil :wait-p t))
+        (when server-conn
+          (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))))))
+
+(deftest test-max-concurrent-streams-client-enforcement (http2-suite)
+  "Verify client stream creation enforces peer SETTINGS_MAX_CONCURRENT_STREAMS
+by waiting on a condvar (with deadline support) rather than sending excess
+streams into REFUSED_STREAM."
+  (let ((release (bordeaux-threads:make-semaphore))
+        (lock (bordeaux-threads:make-lock "mcs-test-lock"))
+        (active 0)
+        (max-active 0)
+        (started-2 (bordeaux-threads:make-semaphore))
+        (server-conn nil)
+        (channel nil))
+    (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+      (unwind-protect
+           (let ((srv-thread
+                   (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf server-conn
+                            (cl-grpc::start-http2-server-connection
+                             server-tr
+                             (lambda (conn stream)
+                               (bordeaux-threads:make-thread
+                                (lambda ()
+                                  (bordeaux-threads:with-lock-held (lock)
+                                    (incf active)
+                                    (when (> active max-active)
+                                      (setf max-active active))
+                                    (when (= active 2)
+                                      (bordeaux-threads:signal-semaphore started-2)))
+                                  (bordeaux-threads:wait-on-semaphore release)
+                                  (respond conn stream "ok")
+                                  (cl-grpc::http2-remove-stream
+                                   conn (cl-grpc::http2-stream-id stream))
+                                  (bordeaux-threads:with-lock-held (lock)
+                                    (decf active)))))
+                             :max-concurrent-streams 2))))))
+             (setf channel (cl-grpc:make-channel
+                            "pipe:0"
+                            :transport-factory (lambda (a) (declare (ignore a)) client-tr)))
+             (let ((conn (cl-grpc::ensure-channel-connection channel)))
+               (bordeaux-threads:join-thread srv-thread)
+               (loop repeat 100
+                     until (eql 2 (cl-grpc::http2-connection-peer-max-concurrent-streams conn))
+                     do (sleep 0.01))
+               (assert-eql 2 (cl-grpc::http2-connection-peer-max-concurrent-streams conn)))
+             (let* ((results (make-array 3 :initial-element nil))
+                    (t0 (bordeaux-threads:make-thread
+                         (lambda ()
+                           (setf (aref results 0)
+                                 (cl-grpc::utf8-to-string
+                                  (car (cl-grpc:grpc-call channel "/t/M"
+                                                          (cl-grpc::string-to-utf8 "0")
+                                                          nil nil nil)))))))
+                    (t1 (bordeaux-threads:make-thread
+                         (lambda ()
+                           (setf (aref results 1)
+                                 (cl-grpc::utf8-to-string
+                                  (car (cl-grpc:grpc-call channel "/t/M"
+                                                          (cl-grpc::string-to-utf8 "1")
+                                                          nil nil nil))))))))
+               (bordeaux-threads:wait-on-semaphore started-2)
+               ;; 3rd call waits for a slot; 4th call with tight deadline times out cleanly.
+               (let ((t2 (bordeaux-threads:make-thread
+                          (lambda ()
+                            (setf (aref results 2)
+                                  (cl-grpc::utf8-to-string
+                                   (car (cl-grpc:grpc-call channel "/t/M"
+                                                           (cl-grpc::string-to-utf8 "2")
+                                                           nil nil nil))))))))
+                 (assert-eql :grpc-status-deadline-exceeded
+                             (status-of
+                              (lambda ()
+                                (cl-grpc:grpc-call channel "/t/M"
+                                                   (cl-grpc::string-to-utf8 "3")
+                                                   (cl-grpc:make-context :deadline 0.06d0)
+                                                   nil nil))))
+                 (loop repeat 3 do (bordeaux-threads:signal-semaphore release))
+                 (bordeaux-threads:join-thread t0)
+                 (bordeaux-threads:join-thread t1)
+                 (bordeaux-threads:join-thread t2)
+                 (assert-eql 2 max-active)
+                 (assert-equal "ok" (aref results 0))
+                 (assert-equal "ok" (aref results 1))
+                 (assert-equal "ok" (aref results 2)))))
+        (loop repeat 4 do (bordeaux-threads:signal-semaphore release))
+        (when channel (cl-grpc:close-channel channel))
+        (when server-conn
+          (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))))))
+
+(deftest test-explicit-cancel-call-wakes-reader-writer-and-async (http2-suite)
+  "Verify exported cancel-call sends RST_STREAM(CANCEL) and wakes threads
+blocked in receive-message, send-message, and async-call-wait."
+  (let ((server-stream nil)
+        (stream-ready (bordeaux-threads:make-semaphore))
+        (server-conn nil)
+        (channel nil))
+    (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+      (unwind-protect
+           (let ((srv-thread
+                   (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf server-conn
+                            (cl-grpc::start-http2-server-connection
+                             server-tr
+                             (lambda (conn stream)
+                               (declare (ignore conn))
+                               (setf server-stream stream)
+                               (bordeaux-threads:signal-semaphore stream-ready))
+                             :grpc-framing-p t))))))
+             (setf channel (cl-grpc:make-channel
+                            "pipe:0"
+                            :transport-factory (lambda (a) (declare (ignore a)) client-tr)))
+             ;; 1. Cancel wakes a thread blocked in receive-message.
+             (let* ((call (cl-grpc:start-grpc-call channel "/t/Hang" nil))
+                    (reader-status nil)
+                    (reader (bordeaux-threads:make-thread
+                             (lambda ()
+                               (setf reader-status
+                                     (status-of (lambda () (cl-grpc::receive-message call))))))))
+               (bordeaux-threads:join-thread srv-thread)
+               (bordeaux-threads:wait-on-semaphore stream-ready)
+               (sleep 0.03)
+               (cl-grpc:cancel-call call)
+               (bordeaux-threads:join-thread reader)
+               (assert-eql :grpc-status-cancelled reader-status)
+               (assert-true (cl-grpc:call-cancelled-p call))
+               ;; Server observes RST_STREAM(CANCEL).
+               (loop repeat 100
+                     until (cl-grpc::http2-stream-rst-error-code server-stream)
+                     do (sleep 0.01))
+               (assert-eql cl-grpc::+h2-error-cancel+
+                           (cl-grpc::http2-stream-rst-error-code server-stream)))
+             ;; 2. Cancel wakes a thread blocked on flow-control in send-message.
+             (let* ((call (cl-grpc:start-grpc-call channel "/t/Backpressure" nil))
+                    (big (cl-grpc::make-octet-vector (* 2 cl-grpc::+h2-local-window-size+)))
+                    (writer-status nil)
+                    (writer (bordeaux-threads:make-thread
+                             (lambda ()
+                               (setf writer-status
+                                     (status-of (lambda () (cl-grpc::send-message call big))))))))
+               (bordeaux-threads:wait-on-semaphore stream-ready)
+               (sleep 0.05)
+               (cl-grpc:cancel-call call)
+               (bordeaux-threads:join-thread writer)
+               (assert-eql :grpc-status-cancelled writer-status))
+             ;; 3. Cancel wakes an in-flight grpc-async-call.
+             (let ((ac (cl-grpc:grpc-async-call
+                        channel "/t/AsyncHang" (cl-grpc::string-to-utf8 "hi")
+                        nil nil nil)))
+               (bordeaux-threads:wait-on-semaphore stream-ready)
+               (cl-grpc:cancel-call ac)
+               (assert-eql :grpc-status-cancelled
+                           (status-of (lambda () (cl-grpc:async-call-wait ac)))))
+             ;; 4. Cancel wakes a thread blocked in free-call-data -> check-server-status.
+             (let* ((call (cl-grpc:start-grpc-call channel "/t/FreeWait" nil))
+                    (free-status nil))
+               (cl-grpc::send-message call (cl-grpc::string-to-utf8 "req") :end-stream t)
+               (bordeaux-threads:wait-on-semaphore stream-ready)
+               (let ((freer (bordeaux-threads:make-thread
+                             (lambda ()
+                               (setf free-status
+                                     (status-of (lambda () (cl-grpc::free-call-data call))))))))
+                 (sleep 0.04)
+                 (cl-grpc:cancel-call call)
+                 (bordeaux-threads:join-thread freer)
+                 (assert-eql :grpc-status-cancelled free-status)
+                 (loop repeat 100
+                       until (cl-grpc::http2-stream-rst-error-code server-stream)
+                       do (sleep 0.01))
+                 (assert-eql cl-grpc::+h2-error-cancel+
+                             (cl-grpc::http2-stream-rst-error-code server-stream)))))
+        (when channel (cl-grpc:close-channel channel))
+        (when server-conn
+          (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))
+        (cl-grpc:shutdown-grpc)))))
+
+(deftest test-two-phase-graceful-shutdown-wire-sequence (http2-suite)
+  "Verify RFC 7540 Section 6.8 two-phase GOAWAY sequence: first GOAWAY with
+last-stream-id 2^31-1 + PING, then after PING ACK final GOAWAY with actual
+last-stream-id, and refusal of subsequent higher stream IDs."
+  (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((server-conn nil))
+      (unwind-protect
+           (let ((srv-thread
+                   (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf server-conn
+                            (cl-grpc::start-http2-server-connection
+                             server-tr (lambda (c s) (declare (ignore c s)))))))))
+             ;; Hand-drive raw client preface + stream 1 HEADERS so we can inspect frames.
+             (cl-grpc:transport-write-all client-tr cl-grpc::*h2-client-preface*)
+             (bordeaux-threads:join-thread srv-thread)
+             ;; Drain server initial SETTINGS + WINDOW_UPDATE.
+             (let ((f1 (cl-grpc::read-http2-frame client-tr))
+                   (f2 (cl-grpc::read-http2-frame client-tr)))
+               (assert-eql cl-grpc::+h2-frame-settings+ (cl-grpc::http2-frame-type f1))
+               (assert-eql cl-grpc::+h2-frame-window-update+ (cl-grpc::http2-frame-type f2)))
+             ;; Open stream 1 on raw wire so server last-peer-stream-id becomes 1.
+             (let* ((enc (cl-grpc::make-hpack-context))
+                    (hblock (cl-grpc::hpack-encode-headers enc *request-headers*)))
+               (cl-grpc:transport-write-all
+                client-tr
+                (cl-grpc::encode-http2-frame
+                 cl-grpc::+h2-frame-headers+
+                 (logior cl-grpc::+h2-flag-end-headers+ cl-grpc::+h2-flag-end-stream+)
+                 1 hblock)))
+             (loop repeat 100
+                   until (= 1 (cl-grpc::http2-connection-last-peer-stream-id server-conn))
+                   do (sleep 0.01))
+             ;; Start Phase 1 graceful shutdown.
+             (cl-grpc::http2-start-graceful-shutdown server-conn)
+             (let ((go1 (cl-grpc::read-http2-frame client-tr))
+                   (ping (cl-grpc::read-http2-frame client-tr)))
+               (assert-eql cl-grpc::+h2-frame-goaway+ (cl-grpc::http2-frame-type go1))
+               (assert-eql cl-grpc::+h2-max-stream-id+
+                           (cl-grpc::read-u31-be (cl-grpc::http2-frame-payload go1) 0))
+               (assert-eql cl-grpc::+h2-error-no-error+
+                           (cl-grpc::read-u32-be (cl-grpc::http2-frame-payload go1) 4))
+               (assert-eql cl-grpc::+h2-frame-ping+ (cl-grpc::http2-frame-type ping))
+               (assert-eql 0 (cl-grpc::http2-frame-flags ping))
+               ;; Reply PING ACK -> Phase 1 wait completes and Phase 2 sends final GOAWAY(1).
+               (let ((wait-th (bordeaux-threads:make-thread
+                               (lambda ()
+                                 (cl-grpc::http2-wait-shutdown-ping-ack
+                                  server-conn (+ (cl-grpc::monotonic-time-seconds) 2.0d0))))))
+                 (cl-grpc:transport-write-all
+                  client-tr
+                  (cl-grpc::encode-http2-frame
+                   cl-grpc::+h2-frame-ping+ cl-grpc::+h2-flag-ack+
+                   0 (cl-grpc::http2-frame-payload ping)))
+                 (assert-true (bordeaux-threads:join-thread wait-th)))
+               (cl-grpc::http2-finish-graceful-shutdown server-conn)
+               (let ((go2 (cl-grpc::read-http2-frame client-tr)))
+                 (assert-eql cl-grpc::+h2-frame-goaway+ (cl-grpc::http2-frame-type go2))
+                 (assert-eql 1 (cl-grpc::read-u31-be (cl-grpc::http2-frame-payload go2) 0))
+                 (assert-eql cl-grpc::+h2-error-no-error+
+                             (cl-grpc::read-u32-be (cl-grpc::http2-frame-payload go2) 4)))
+               ;; Stream 3 after final GOAWAY(1) is refused with REFUSED_STREAM.
+               (let* ((enc2 (cl-grpc::make-hpack-context))
+                      (hblock2 (cl-grpc::hpack-encode-headers enc2 *request-headers*)))
+                 (cl-grpc:transport-write-all
+                  client-tr
+                  (cl-grpc::encode-http2-frame
+                   cl-grpc::+h2-frame-headers+
+                   (logior cl-grpc::+h2-flag-end-headers+ cl-grpc::+h2-flag-end-stream+)
+                   3 hblock2)))
+               (let ((rst (cl-grpc::read-http2-frame client-tr)))
+                 (assert-eql cl-grpc::+h2-frame-rst-stream+ (cl-grpc::http2-frame-type rst))
+                 (assert-eql 3 (cl-grpc::http2-frame-stream-id rst))
+                 (assert-eql cl-grpc::+h2-error-refused-stream+
+                             (cl-grpc::read-u32-be (cl-grpc::http2-frame-payload rst) 0)))))
+        (when server-conn
+          (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))
+        (cl-grpc:transport-close client-tr)))))
+
+(deftest test-close-connection-unblocks-stalled-writer (http2-suite)
+  "Verify close-http2-connection with :send-goaway-p t does not hang on
+write-lock when a writer is stalled in transport-write-all."
+  (multiple-value-bind (raw-c server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((client-tr (make-instance 'blocking-write-transport :inner raw-c))
+          (client-conn nil)
+          (server-conn nil))
+      (unwind-protect
+           (let ((srv-thread
+                   (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf server-conn
+                            (cl-grpc::start-http2-server-connection
+                             server-tr (lambda (c s) (declare (ignore c s)))))))))
+             (setf client-conn (cl-grpc::start-http2-client-connection client-tr))
+             (bordeaux-threads:join-thread srv-thread)
+             (let ((stream (cl-grpc::http2-open-stream client-conn *request-headers*))
+                   (writer-err nil))
+               (setf (bwt-block-p client-tr) t)
+               (let ((writer
+                       (bordeaux-threads:make-thread
+                        (lambda ()
+                          (handler-case
+                              (let ((*block-write-this-thread* t))
+                                (cl-grpc::http2-send-data
+                                 client-conn stream (cl-grpc::make-octet-vector 16)
+                                 :end-stream t))
+                            (error (e)
+                              (setf writer-err e)))))))
+                 (bordeaux-threads:wait-on-semaphore (bwt-entered client-tr))
+                 (let ((t0 (cl-grpc::monotonic-time-seconds)))
+                   (cl-grpc::close-http2-connection client-conn :send-goaway-p t :wait-p t)
+                   (assert-true (< (- (cl-grpc::monotonic-time-seconds) t0) 3.0d0)))
+                 (bordeaux-threads:join-thread writer)
+                 (assert-true (cl-grpc::http2-connection-closed-p client-conn))
+                 (assert-true writer-err))))
+        (when client-conn
+          (cl-grpc::close-http2-connection client-conn :send-goaway-p nil :wait-p t))
+        (when server-conn
+          (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))))))
+
+(deftest test-ctrl-queue-saturation-window-ping-and-overflow (http2-suite)
+  "Verify stream WINDOW_UPDATE credits coalesce under control-queue saturation,
+Phase 1 shutdown PING uses :force-p t, and %enqueue-server-error-headers fails
+the connection with ENHANCE_YOUR_CALM on :overflow without marking end-stream."
+  (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((conn (cl-grpc::%make-http2-connection :transport server-tr :role :server)))
+      (unwind-protect
+           (progn
+             ;; Saturate ctrl-queue to +h2-max-ctrl-queue+.
+             (bordeaux-threads:with-lock-held ((cl-grpc::http2-connection-ctrl-lock conn))
+               (setf (cl-grpc::http2-connection-ctrl-queue-count conn)
+                     cl-grpc::+h2-max-ctrl-queue+))
+             ;; 1. Stream WINDOW_UPDATE credits coalesce and are never dropped.
+             (cl-grpc::%http2-enqueue-window-update conn 1 1024)
+             (cl-grpc::%http2-enqueue-window-update conn 1 2048)
+             (let ((tbl (cl-grpc::http2-connection-ctrl-pending-stream-window-updates conn)))
+               (assert-true tbl)
+               (assert-eql 3072 (values (gethash 1 tbl))))
+             ;; 2. Phase 1 graceful shutdown PING succeeds with :force-p t even at 4096.
+             (cl-grpc::http2-start-graceful-shutdown conn)
+             (assert-eql (+ cl-grpc::+h2-max-ctrl-queue+ 2)
+                         (cl-grpc::http2-connection-ctrl-queue-count conn))
+             ;; 3. %enqueue-server-error-headers signals ENHANCE_YOUR_CALM on :overflow
+             ;;    without setting end-stream-sent-p.
+             (let ((stream (cl-grpc::%make-http2-stream :id 3 :connection conn))
+                   (err-code nil))
+               (handler-case
+                   (cl-grpc::%enqueue-server-error-headers conn stream '((":status" . "415")))
+                 (cl-grpc::http2-protocol-error (e)
+                   (setf err-code (cl-grpc::http2-error-code e))))
+               (assert-eql cl-grpc::+h2-error-enhance-your-calm+ err-code)
+               (assert-false (cl-grpc::http2-stream-end-stream-sent-p stream))))
+        (cl-grpc:transport-close client-tr)
+        (cl-grpc:transport-close server-tr)))))
+
+(deftest test-pre-stream-cancel-and-recycled-parent-stream (http2-suite)
+  "Verify cancelling an async call immediately wakes connect, stream-slot, and
+initial unary send-window waits, and retired/recycled parent streams do not
+falsely cancel or interfere with downstream calls."
+  ;; 1. Cancel wakes async call blocked in ensure-channel-connection.
+  (let ((entered (bordeaux-threads:make-semaphore))
+        (release (bordeaux-threads:make-semaphore))
+        (server-conn nil)
+        (srv-init nil))
+    (flet ((slow-factory (addr)
+             (declare (ignore addr))
+             (bordeaux-threads:signal-semaphore entered)
+             (bordeaux-threads:wait-on-semaphore release)
+             (multiple-value-bind (c-tr s-tr) (cl-grpc::make-pipe-transport-pair)
+               (setf srv-init
+                     (bordeaux-threads:make-thread
+                      (lambda ()
+                        (ignore-errors
+                          (setf server-conn
+                                (cl-grpc::start-http2-server-connection
+                                 s-tr (lambda (c s) (declare (ignore c s)))))))))
+               c-tr)))
+      (let* ((ch (cl-grpc:make-channel "pipe:0" :transport-factory #'slow-factory))
+             (first-caller (bordeaux-threads:make-thread
+                            (lambda ()
+                              (ignore-errors (cl-grpc::ensure-channel-connection ch))))))
+        (unwind-protect
+             (progn
+               (bordeaux-threads:wait-on-semaphore entered)
+               (let ((ac (cl-grpc:grpc-async-call
+                          ch "/t/WaitConnect" (cl-grpc::string-to-utf8 "hi")
+                          nil nil nil)))
+                 (sleep 0.04)
+                 (cl-grpc:cancel-call ac)
+                 (let ((t0 (cl-grpc::monotonic-time-seconds)))
+                   (assert-eql :grpc-status-cancelled
+                               (status-of (lambda () (cl-grpc:async-call-wait ac))))
+                   (assert-true (< (- (cl-grpc::monotonic-time-seconds) t0) 1.0d0)))))
+          (bordeaux-threads:signal-semaphore release)
+          (cl-grpc:close-channel ch)
+          (ignore-errors (bordeaux-threads:join-thread first-caller))
+          (when srv-init (ignore-errors (bordeaux-threads:join-thread srv-init)))
+          (when server-conn
+            (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))))))
+  ;; 2. Cancel wakes async call blocked in %wait-client-stream-slot and
+  ;;    large single-message unary %reserve-send-window.
+  (let ((server-conn nil)
+        (server-stream nil)
+        (channel nil)
+        (stream-ready (bordeaux-threads:make-semaphore)))
+    (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+      (unwind-protect
+           (let ((srv-thread
+                   (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf server-conn
+                            (cl-grpc::start-http2-server-connection
+                             server-tr
+                             (lambda (c s)
+                               (declare (ignore c))
+                               (setf server-stream s)
+                               (bordeaux-threads:signal-semaphore stream-ready))
+                             :max-concurrent-streams 1
+                             :grpc-framing-p t))))))
+             (setf channel (cl-grpc:make-channel
+                            "pipe:0"
+                            :transport-factory (lambda (a) (declare (ignore a)) client-tr)))
+             (let ((conn (cl-grpc::ensure-channel-connection channel)))
+               (bordeaux-threads:join-thread srv-thread)
+               (loop repeat 100
+                     until (eql 1 (cl-grpc::http2-connection-peer-max-concurrent-streams conn))
+                     do (sleep 0.01)))
+             ;; Occupy the single stream slot so an async call blocks in %wait-client-stream-slot.
+             (let ((holder (cl-grpc:start-grpc-call channel "/t/Hold" nil)))
+               (bordeaux-threads:wait-on-semaphore stream-ready)
+               (let ((ac-slot (cl-grpc:grpc-async-call
+                               channel "/t/WaitSlot" (cl-grpc::string-to-utf8 "hi")
+                               nil nil nil)))
+                 (sleep 0.04)
+                 (cl-grpc:cancel-call ac-slot)
+                 (assert-eql :grpc-status-cancelled
+                             (status-of (lambda () (cl-grpc:async-call-wait ac-slot)))))
+               (cl-grpc:cancel-call holder)
+               (cl-grpc::http2-remove-stream server-conn
+                                             (cl-grpc::http2-stream-id server-stream)))
+             ;; Large unary payload blocks in %reserve-send-window inside
+             ;; http2-open-stream-with-grpc-message; cancel-call wakes it immediately.
+             (let* ((big (cl-grpc::make-octet-vector (* 2 cl-grpc::+h2-local-window-size+)))
+                    (ac-win (cl-grpc:grpc-async-call channel "/t/BigUnary" big nil nil nil)))
+               (bordeaux-threads:wait-on-semaphore stream-ready)
+               (sleep 0.04)
+               (cl-grpc:cancel-call ac-win)
+               (assert-eql :grpc-status-cancelled
+                           (status-of (lambda () (cl-grpc:async-call-wait ac-win))))))
+        (when channel (cl-grpc:close-channel channel))
+        (when server-conn
+          (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))
+        (cl-grpc:shutdown-grpc))))
+  ;; 3. Retired and recycled parent stream does not falsely cancel or attach to
+  ;;    an unrelated RPC's stream.
+  (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((conn (cl-grpc::%make-http2-connection :transport server-tr :role :server)))
+      (unwind-protect
+           (let* ((stream (cl-grpc::%acquire-http2-stream-locked
+                           conn 1 *request-headers* t :identity nil nil nil 65535))
+                  (gen1 (cl-grpc::http2-stream-generation stream))
+                  (stale-parent (cl-grpc::make-call :connection conn
+                                                    :stream stream
+                                                    :stream-generation gen1
+                                                    :is-server-call t)))
+             ;; Mark removed cleanly, retire, drain, and recycle for stream 3.
+             (setf (cl-grpc::http2-stream-removed-p stream) t)
+             (cl-grpc::http2-retire-stream conn stream)
+             (cl-grpc::%drain-retiring-streams conn)
+             (let ((recycled (cl-grpc::%acquire-http2-stream-locked
+                              conn 3 *request-headers* t :identity nil nil nil 65535)))
+               (assert-eq stream recycled)
+               (assert-true (/= gen1 (cl-grpc::http2-stream-generation recycled)))
+               ;; Resetting the recycled stream must not affect stale-parent.
+               (setf (cl-grpc::http2-stream-rst-error-code recycled)
+                     cl-grpc::+h2-error-cancel+)
+               (assert-false (cl-grpc:call-cancelled-p stale-parent))
+               (assert-eql :finished
+                           (cl-grpc::http2-stream-add-cancel-listener
+                            recycled (lambda () nil) gen1))))
+        (cl-grpc:transport-close client-tr)
+        (cl-grpc:transport-close server-tr)))))
+
+(deftest test-cancel-call-generation-guard-and-concurrent-cleanup (http2-suite)
+  "Verify cancel-call never mutates, removes, or resets a recycled stream from
+a newer generation, cancelled server calls never retire their stream to the
+reuse pool, and concurrent cancel-call vs free-call-data serializes cleanup
+and parent-listener detachment cleanly."
+  ;; 1. Stale call referencing a retired and recycled stream must not reset,
+  ;;    mutate, or remove the new RPC's stream.
+  (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((conn (cl-grpc::%make-http2-connection :transport client-tr :role :client)))
+      (unwind-protect
+           (let* ((stream (cl-grpc::%acquire-http2-stream-locked
+                           conn 1 *request-headers* t :identity nil nil nil 65535))
+                  (gen1 (cl-grpc::http2-stream-generation stream))
+                  (stale-call (cl-grpc::make-call :connection conn
+                                                  :stream stream
+                                                  :stream-generation gen1)))
+             (setf (gethash 1 (cl-grpc::http2-connection-streams conn)) stream)
+             (cl-grpc::http2-remove-stream conn 1)
+             (cl-grpc::http2-retire-stream conn stream)
+             (cl-grpc::%drain-retiring-streams conn)
+             (let ((recycled (cl-grpc::%acquire-http2-stream-locked
+                              conn 3 *request-headers* t :identity nil nil nil 65535)))
+               (setf (gethash 3 (cl-grpc::http2-connection-streams conn)) recycled)
+               (assert-eq stream recycled)
+               (assert-true (/= gen1 (cl-grpc::http2-stream-generation recycled)))
+               (cl-grpc:cancel-call stale-call)
+               (assert-true (cl-grpc:call-cancelled-p stale-call))
+               (assert-true (cl-grpc::call-call-cleaned-up-p stale-call))
+               ;; The recycled stream belonging to stream 3 must be untouched.
+               (assert-false (cl-grpc::http2-stream-rst-error-code recycled))
+               (assert-false (cl-grpc::http2-stream-end-stream-received-p recycled))
+               (assert-false (cl-grpc::http2-stream-removed-p recycled))
+               (assert-eq recycled (values (cl-grpc::http2-get-stream conn 3)))
+               ;; No RST_STREAM frame should have been written to client-tr.
+               (assert-false (cl-grpc::pipe-endpoint-chunks
+                              (cl-grpc::pipe-transport-read-end server-tr)))))
+        (cl-grpc:transport-close client-tr)
+        (cl-grpc:transport-close server-tr))))
+  ;; 2. %free-server-call-data checks call-locally-cancelled-p and never retires
+  ;;    a cancelled server stream to the reuse pool.
+  (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((conn (cl-grpc::%make-http2-connection :transport server-tr :role :server)))
+      (unwind-protect
+           (let* ((s1 (cl-grpc::%acquire-http2-stream-locked
+                       conn 1 *request-headers* t :identity nil t t 65535))
+                  (cancelled-srv (cl-grpc::make-call
+                                  :connection conn
+                                  :stream s1
+                                  :stream-generation (cl-grpc::http2-stream-generation s1)
+                                  :is-server-call t
+                                  :locally-cancelled-p t))
+                  (s3 (cl-grpc::%acquire-http2-stream-locked
+                       conn 3 *request-headers* t :identity nil t t 65535))
+                  (normal-srv (cl-grpc::make-call
+                               :connection conn
+                               :stream s3
+                               :stream-generation (cl-grpc::http2-stream-generation s3)
+                               :is-server-call t)))
+             (setf (gethash 1 (cl-grpc::http2-connection-streams conn)) s1
+                   (gethash 3 (cl-grpc::http2-connection-streams conn)) s3)
+             (cl-grpc::free-call-data cancelled-srv)
+             (assert-false (cl-grpc::http2-get-stream conn 1))
+             (assert-false (member s1 (cl-grpc::http2-connection-retiring-streams conn)
+                                   :test #'eq))
+             (cl-grpc::free-call-data normal-srv)
+             (assert-false (cl-grpc::http2-get-stream conn 3))
+             (assert-true (member s3 (cl-grpc::http2-connection-retiring-streams conn)
+                                  :test #'eq))
+             (assert-false (cl-grpc::call-stream normal-srv)))
+        (cl-grpc:transport-close client-tr)
+        (cl-grpc:transport-close server-tr))))
+  ;; 3. Concurrent cancel-call vs free-call-data with an attached parent cancel
+  ;;    listener serializes cleanup and leaves no leaked listeners or errors.
+  (multiple-value-bind (client-tr server-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((server-conn nil)
+          (channel nil)
+          (parent-stream (cl-grpc::%make-http2-stream :id 99 :generation 7)))
+      (unwind-protect
+           (let ((srv-thread
+                   (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf server-conn
+                            (cl-grpc::start-http2-server-connection
+                             server-tr
+                             (lambda (conn stream)
+                               (declare (ignore conn stream)))
+                             :grpc-framing-p t))))))
+             (setf channel (cl-grpc:make-channel
+                            "pipe:0"
+                            :transport-factory (lambda (a) (declare (ignore a)) client-tr)))
+             (cl-grpc::ensure-channel-connection channel)
+             (bordeaux-threads:join-thread srv-thread)
+             (let ((parent-call (cl-grpc::make-call
+                                 :stream parent-stream
+                                 :stream-generation 7
+                                 :is-server-call t)))
+               (loop repeat 20
+                     do (let* ((call (cl-grpc::%start-grpc-call-with-message
+                                      channel "/t/Race" (cl-grpc::string-to-utf8 "hi") nil))
+                               (unexpected-err nil))
+                          (cl-grpc::%attach-parent-cancel-listener call parent-call)
+                          (let ((t-free (bordeaux-threads:make-thread
+                                         (lambda ()
+                                           (handler-case
+                                               (cl-grpc::free-call-data call)
+                                             (cl-grpc:grpc-call-error () nil)
+                                             (error (e) (setf unexpected-err e))))))
+                                (t-cancel1 (bordeaux-threads:make-thread
+                                            (lambda ()
+                                              (handler-case
+                                                  (cl-grpc:cancel-call call)
+                                                (error (e) (setf unexpected-err e))))))
+                                (t-cancel2 (bordeaux-threads:make-thread
+                                            (lambda ()
+                                              (handler-case
+                                                  (cl-grpc:cancel-call call)
+                                                (error (e) (setf unexpected-err e)))))))
+                            (bordeaux-threads:join-thread t-free)
+                            (bordeaux-threads:join-thread t-cancel1)
+                            (bordeaux-threads:join-thread t-cancel2))
+                          (assert-false unexpected-err)
+                          (assert-true (cl-grpc::call-call-cleaned-up-p call))
+                          (assert-true (cl-grpc:call-cancelled-p call))
+                          (assert-false (cl-grpc::call-parent-cancel-fn call))))
+               (assert-false (cl-grpc::http2-stream-cancel-listeners parent-stream))))
+        (when channel (cl-grpc:close-channel channel))
+        (when server-conn
+          (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))))))

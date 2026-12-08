@@ -34,9 +34,15 @@ non-NIL and the octets do not all arrive in time, signals TRANSPORT-TIMEOUT."))
     (error "Invalid buffer range [~D, ~D) for a buffer of length ~D."
            start end (length buffer))))
 
-(defgeneric transport-write-all (transport buffer &key start end)
+(defvar *transport-write-deadline* nil
+  "Optional monotonic deadline in seconds inherited by TCP-TRANSPORT writes when
+:TIMEOUT is omitted, allowing write deadlines to pass through wrapping transports.")
+
+(defgeneric transport-write-all (transport buffer &key start end &allow-other-keys)
   (:documentation
-   "Writes all octets in BUFFER[START..END) to TRANSPORT and flushes."))
+   "Writes all octets in BUFFER[START..END) to TRANSPORT and flushes.
+When TIMEOUT (seconds) is non-NIL and the write does not complete in time,
+transports that support write timeouts signal TRANSPORT-TIMEOUT."))
 
 (defgeneric transport-close (transport)
   (:documentation
@@ -395,7 +401,8 @@ client connection to ADDRESS and returns a TCP-TRANSPORT."
              t)
         (%tcp-transport-release-op tr))))
 
-  (defmethod transport-write-all ((tr tcp-transport) buffer &key (start 0) (end (length buffer)))
+  (defmethod transport-write-all ((tr tcp-transport) buffer
+                                  &key (start 0) (end (length buffer)) timeout)
     (%check-buffer-bounds buffer start end)
     (when (= start end)
       (return-from transport-write-all t))
@@ -410,6 +417,10 @@ client connection to ADDRESS and returns a TCP-TRANSPORT."
                ;; sb-bsd-sockets:socket-send has no :start offset parameter).
                (flags (logior sb-bsd-sockets-internal::msg-dontwait
                               #+linux sb-bsd-sockets-internal::msg-nosignal))
+               (deadline (cond
+                           (timeout (+ (monotonic-time-seconds) (float timeout 1.0d0)))
+                           (*transport-write-deadline* *transport-write-deadline*)
+                           (t nil)))
                (pos start))
            (declare (type octet-vector vec)
                     (type fixnum start end pos))
@@ -435,8 +446,10 @@ client connection to ADDRESS and returns a TCP-TRANSPORT."
                                   (eql errno sb-unix:ewouldblock))
                               (unless (tcp-transport-open-p tr)
                                 (error "TCP transport closed while writing"))
-                              (when (eq (%poll-fd-or-wakeup fd wake-rfd :output) :closed)
-                                (error "TCP transport closed while writing")))
+                              (ecase (%poll-fd-or-wakeup fd wake-rfd :output deadline)
+                                (:ready)
+                                (:timeout (error 'transport-timeout))
+                                (:closed (error "TCP transport closed while writing"))))
                              (t
                               (error "TCP write failed (errno ~D)" errno))))))))
            t)
@@ -662,7 +675,9 @@ TCP-TRANSPORT, or NIL if LISTENER has been closed."
     (bordeaux-threads:with-lock-held ((pipe-endpoint-lock we))
       (not (pipe-endpoint-closed-p we)))))
 
-(defmethod transport-write-all ((tr pipe-transport) buffer &key (start 0) (end (length buffer)))
+(defmethod transport-write-all ((tr pipe-transport) buffer
+                                &key (start 0) (end (length buffer)) timeout)
+  (declare (ignore timeout))
   (%check-buffer-bounds buffer start end)
   (let* ((we (pipe-transport-write-end tr))
          (len (- end start))

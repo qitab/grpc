@@ -57,6 +57,8 @@
    #:async-call-ready-p
    #:async-call-wait
    #:check-server-status
+   #:cancel-call
+   #:call-cancelled-p
    #:with-client-stream
    #:stream-send
    #:stream-receive
@@ -74,6 +76,9 @@
    #:context-deadline
    #:context-metadata
    #:context-compression
+   #:context-propagate
+   #:*current-call*
+   #:*propagate-context*
    #:call-context
    #:status-code-to-integer
    #:integer-to-status-code
@@ -139,4 +144,5 @@
    #:*max-concurrent-streams*
    #:*max-concurrent-connections*
    #:*handshake-timeout*
+   #:*write-timeout*
    #:*on-handler-error*))

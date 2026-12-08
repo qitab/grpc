@@ -12,7 +12,7 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
 ## Features
 
 - **RFC 7541 HPACK**: Static table, dynamic table with eviction and size updates, prefix integers, and full RFC 7541 Appendix B Huffman encoder & decoder.
-- **RFC 7540 HTTP/2**: Binary framing, multiplexed streams over a persistent connection, `HEADERS` + `CONTINUATION` reassembly, `DATA` frame splitting, `SETTINGS`, `PING`/`PING ACK`, `WINDOW_UPDATE` connection & stream flow control, `RST_STREAM`, and `GOAWAY`.
+- **RFC 7540 HTTP/2**: Binary framing, multiplexed streams over a persistent connection, `HEADERS` + `CONTINUATION` reassembly, `DATA` frame splitting, `SETTINGS` (with client `SETTINGS_MAX_CONCURRENT_STREAMS` enforcement), `PING`/`PING ACK` keepalive (`:keepalive-time`, `:keepalive-timeout`, `:keepalive-permit-without-calls`) and `:idle-timeout`, asynchronous control-frame writing (preventing reader-thread write-lock deadlocks), `WINDOW_UPDATE` connection & stream flow control, `RST_STREAM`, and two-phase `GOAWAY` graceful shutdown (`stop-grpc-server :grace-period`).
 - **Pure-Lisp gRPC `gzip` Compression**: Full RFC 1951 DEFLATE (stored, fixed Huffman, and dynamic Huffman inflate; LZ77 + fixed Huffman deflate with stored fallback) and RFC 1952 gzip codec with CRC-32/ISIZE validation and streaming `*max-receive-message-size*` zip-bomb protection. Advertises `grpc-accept-encoding: identity,gzip` and supports channel-level (`:compression :gzip`), server-level (`:compression :gzip`), global (`*default-compression*`), and per-call (`make-context :compression :gzip`) compression.
 
 - **Pluggable Transport Layer**: Generic `transport` protocol (`transport-read-exact`, `transport-write-all`, `transport-close`, `transport-open-p`) with SBCL TCP (`sb-bsd-sockets`), Unix domain sockets (`unix:/path`, `unix:///path`, `make-unix-transport`, `make-unix-listener`), and an in-memory `pipe-transport` for unit testing. Custom transports (such as TLS) can be plugged in via `make-channel :transport-factory ... :scheme "https"` on clients and by specializing `server-credentials-valid-p` / `server-credentials-handshake` on servers.
@@ -20,7 +20,7 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
   - Unary, server-streaming, client-streaming, and bidirectional-streaming RPCs.
   - Synchronous and non-blocking asynchronous calls (`:callback`, `grpc-async-call`, `async-call-wait`, `async-call-ready-p`).
   - ASCII and binary (`-bin` Base64) request/response/trailing metadata.
-  - Per-RPC deadlines (`grpc-timeout`) and percent-encoded `grpc-message` status details across all 17 gRPC status codes.
+  - Per-RPC deadlines (`grpc-timeout`), explicit cancellation (`cancel-call`, `call-cancelled-p`), automatic `*current-call*` remaining-deadline and cancellation propagation (`*propagate-context*`, `make-context :propagate`), and percent-encoded `grpc-message` status details across all 17 gRPC status codes.
   - Multi-threaded worker pool server (`run-grpc-server`, `run-grpc-proto-server`, `dispatch-requests`).
   - Coexists in the same image with the C-core `#:grpc` package via `#:cl-grpc` and `with-cl-protobufs-rpc` / `install-cl-protobufs-hooks`.
 
@@ -46,6 +46,8 @@ Set these globally (`setf`): most are read on threads `cl-grpc` creates, which d
 - `*max-concurrent-streams*` (1024): streams a server accepts per connection; further ones are refused with `REFUSED_STREAM`.
 - `*max-concurrent-connections*` (1024): concurrent client connections (active plus pending handshake) a server accepts at once, or `NIL` for no limit.
 - `*handshake-timeout*` (20 s): how long a server waits for transport and HTTP/2 handshakes on an accepted connection.
+- `*write-timeout*` (`NIL`): default write timeout in seconds for HTTP/2 transport writes (`transport-write-all :timeout`).
+- `*propagate-context*` (`T`): automatically propagates remaining deadline and cancellation from `*current-call*` to downstream client calls unless overridden via `(make-context :propagate nil)`.
 - `*on-handler-error*`: function of `(condition method-name)` called for unhandled handler errors; by default writes a line to `*error-output*`.
 - `*default-thread-pool-size*`: default size of server and client worker pools.
 

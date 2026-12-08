@@ -383,7 +383,7 @@ flow-control window, or the client fails locally before half-closing."
 connection keeps serving other calls."
   (cl-grpc:init-grpc)
   (unwind-protect
-       (with-ephemeral-server (port (list (echo-method)) :exit-count 1)
+       (with-ephemeral-server (port (list (echo-method)) :exit-count nil)
          (cl-grpc:with-insecure-channel (channel (format nil "127.0.0.1:~D" port))
            (let* ((conn (cl-grpc::ensure-channel-connection channel))
                   (call (cl-grpc::make-call
@@ -472,3 +472,295 @@ credentials validation."
                                                  nil nil nil))))
                (assert-false handler-errors)))))
     (cl-grpc:shutdown-grpc)))
+
+(deftest test-tcp-write-timeout (integration-suite)
+  "Verify transport-write-all honors :TIMEOUT and signals TRANSPORT-TIMEOUT
+when the peer stops reading and the TCP send buffer fills."
+  (let* ((listener (cl-grpc:make-tcp-listener "127.0.0.1:0"))
+         (addr (format nil "127.0.0.1:~D" (cl-grpc:listener-port listener)))
+         (client-tr nil)
+         (server-tr nil))
+    (unwind-protect
+         (let ((accept-th (bordeaux-threads:make-thread
+                           (lambda () (setf server-tr (cl-grpc:listener-accept listener))))))
+           (setf client-tr (cl-grpc:make-tcp-transport addr))
+           (bordeaux-threads:join-thread accept-th)
+           (let ((chunk (make-array 65536 :element-type '(unsigned-byte 8) :initial-element 65))
+                 (timed-out-p nil))
+             ;; Write until loopback socket send/recv buffers fill (~4-16 MiB).
+             (handler-case
+                 (loop repeat 512
+                       do (cl-grpc:transport-write-all client-tr chunk :timeout 0.05d0))
+               (cl-grpc:transport-timeout ()
+                 (setf timed-out-p t)))
+             (assert-true timed-out-p)))
+      (when client-tr (cl-grpc:transport-close client-tr))
+      (when server-tr (cl-grpc:transport-close server-tr))
+      (cl-grpc:listener-close listener))))
+
+(deftest test-graceful-server-shutdown-drains-in-flight-rpcs (integration-suite)
+  "Verify stop-grpc-server :grace-period drains in-flight RPCs to completion,
+force-closes stuck RPCs once the grace period expires, and supports :grace-period 0."
+  (cl-grpc:init-grpc)
+  (unwind-protect
+       (progn
+         ;; 1. In-flight RPC completes cleanly within grace-period.
+         (let* ((entered (bordeaux-threads:make-semaphore))
+                (release (bordeaux-threads:make-semaphore))
+                (methods (list (cl-grpc:make-method-details
+                                :name "/shutdown.Test/Slow"
+                                :serializer #'identity
+                                :deserializer #'identity
+                                :action (lambda (msg call)
+                                          (declare (ignore call))
+                                          (bordeaux-threads:signal-semaphore entered)
+                                          (bordeaux-threads:wait-on-semaphore release)
+                                          msg))))
+                (server (cl-grpc::start-grpc-server-instance "127.0.0.1:0"))
+                (addr (format nil "127.0.0.1:~D" (cl-grpc:server-port server)))
+                (pool (cl-grpc:make-thread-pool :max-threads 4))
+                (disp-th (bordeaux-threads:make-thread
+                          (lambda ()
+                            (cl-grpc:dispatch-requests methods server :thread-pool pool)))))
+           (unwind-protect
+                (cl-grpc:with-insecure-channel (ch addr)
+                  (let* ((payload (cl-grpc::string-to-utf8 "drained-ok"))
+                         (reply nil)
+                         (call-th (bordeaux-threads:make-thread
+                                   (lambda ()
+                                     (setf reply (car (cl-grpc:grpc-call
+                                                       ch "/shutdown.Test/Slow"
+                                                       payload nil nil nil)))))))
+                    (bordeaux-threads:wait-on-semaphore entered)
+                    (let ((stop-th (bordeaux-threads:make-thread
+                                    (lambda ()
+                                      (cl-grpc:stop-grpc-server server :grace-period 5)))))
+                      (sleep 0.08)
+                      ;; Release in-flight RPC; it must succeed with OK during grace period.
+                      (bordeaux-threads:signal-semaphore release)
+                      (bordeaux-threads:join-thread call-th)
+                      (bordeaux-threads:join-thread stop-th)
+                      (assert-equalp payload reply))))
+             (bordeaux-threads:signal-semaphore release)
+             (cl-grpc:stop-grpc-server server :grace-period 0)
+             (bordeaux-threads:join-thread disp-th)
+             (cl-grpc:shutdown-thread-pool pool :wait-p t)))
+         ;; 2. Stuck RPC is force-closed when grace-period expires.
+         (let* ((entered (bordeaux-threads:make-semaphore))
+                (release (bordeaux-threads:make-semaphore))
+                (methods (list (cl-grpc:make-method-details
+                                :name "/shutdown.Test/Stuck"
+                                :serializer #'identity
+                                :deserializer #'identity
+                                :action (lambda (msg call)
+                                          (declare (ignore call))
+                                          (bordeaux-threads:signal-semaphore entered)
+                                          (bordeaux-threads:wait-on-semaphore release)
+                                          msg))))
+                (server (cl-grpc::start-grpc-server-instance "127.0.0.1:0"))
+                (addr (format nil "127.0.0.1:~D" (cl-grpc:server-port server)))
+                (pool (cl-grpc:make-thread-pool :max-threads 4))
+                (disp-th (bordeaux-threads:make-thread
+                          (lambda ()
+                            (cl-grpc:dispatch-requests methods server :thread-pool pool)))))
+           (unwind-protect
+                (cl-grpc:with-insecure-channel (ch addr)
+                  (let* ((call-status nil)
+                         (call-th (bordeaux-threads:make-thread
+                                   (lambda ()
+                                     (setf call-status
+                                           (status-of
+                                            (lambda ()
+                                              (cl-grpc:grpc-call
+                                               ch "/shutdown.Test/Stuck"
+                                               (cl-grpc::string-to-utf8 "stuck")
+                                               nil nil nil))))))))
+                    (bordeaux-threads:wait-on-semaphore entered)
+                    (let ((t0 (cl-grpc::monotonic-time-seconds)))
+                      (cl-grpc:stop-grpc-server server :grace-period 0.12d0)
+                      (assert-true (< (- (cl-grpc::monotonic-time-seconds) t0) 2.0d0)))
+                    (bordeaux-threads:join-thread call-th)
+                    (assert-eql :grpc-status-unavailable call-status)))
+             (bordeaux-threads:signal-semaphore release)
+             (cl-grpc:stop-grpc-server server :grace-period 0)
+             (bordeaux-threads:join-thread disp-th)
+             (cl-grpc:shutdown-thread-pool pool :wait-p t))))
+    (cl-grpc:shutdown-grpc)))
+
+(deftest test-context-propagation-deadline-and-cancellation (integration-suite)
+  "Verify *current-call* binding on server handlers and automatic remaining
+deadline and cancellation propagation to downstream client calls (including
+opt-out via :propagate nil)."
+  (cl-grpc:init-grpc)
+  (unwind-protect
+       (let* ((backend-entered (bordeaux-threads:make-semaphore))
+              (backend-observed-deadline nil)
+              (backend-observed-cancel nil)
+              (backend-release (bordeaux-threads:make-semaphore))
+              (frontend-saw-current-call nil)
+              (backend-methods
+                (list
+                 (cl-grpc:make-method-details
+                  :name "/prop.Backend/CheckDeadline"
+                  :serializer #'identity
+                  :deserializer #'identity
+                  :action (lambda (msg call)
+                            (setf backend-observed-deadline
+                                  (cl-grpc:context-deadline (cl-grpc:call-context call)))
+                            (when (string= (cl-grpc::utf8-to-string msg) "slow")
+                              (sleep 0.4))
+                            msg))
+                 (cl-grpc:make-method-details
+                  :name "/prop.Backend/WaitCancel"
+                  :serializer #'identity
+                  :deserializer #'identity
+                  :action (lambda (msg call)
+                            (bordeaux-threads:signal-semaphore backend-entered)
+                            (loop repeat 200
+                                  when (cl-grpc:call-cancelled-p call)
+                                    do (setf backend-observed-cancel t)
+                                       (return)
+                                  do (sleep 0.01))
+                            (unless backend-observed-cancel
+                              (bordeaux-threads:wait-on-semaphore backend-release))
+                            msg))))
+              (backend-server (cl-grpc::start-grpc-server-instance "127.0.0.1:0"))
+              (backend-addr (format nil "127.0.0.1:~D" (cl-grpc:server-port backend-server)))
+              (backend-pool (cl-grpc:make-thread-pool :max-threads 4))
+              (backend-disp (bordeaux-threads:make-thread
+                             (lambda ()
+                               (cl-grpc:dispatch-requests
+                                backend-methods backend-server :thread-pool backend-pool))))
+              (backend-channel (cl-grpc:make-channel backend-addr))
+              (frontend-methods
+                (list
+                 (cl-grpc:make-method-details
+                  :name "/prop.Frontend/CallBackend"
+                  :serializer #'identity
+                  :deserializer #'identity
+                  :action (lambda (msg call)
+                            (setf frontend-saw-current-call (eq cl-grpc:*current-call* call))
+                            (sleep 0.05)
+                            (car (cl-grpc:grpc-call backend-channel
+                                                    "/prop.Backend/CheckDeadline"
+                                                    msg nil nil nil))))
+                 (cl-grpc:make-method-details
+                  :name "/prop.Frontend/CallBackendNoProp"
+                  :serializer #'identity
+                  :deserializer #'identity
+                  :action (lambda (msg call)
+                            (declare (ignore call))
+                            (car (cl-grpc:grpc-call backend-channel
+                                                    "/prop.Backend/CheckDeadline"
+                                                    msg
+                                                    (cl-grpc:make-context :propagate nil)
+                                                    nil nil))))
+                 (cl-grpc:make-method-details
+                  :name "/prop.Frontend/CallWaitCancel"
+                  :serializer #'identity
+                  :deserializer #'identity
+                  :action (lambda (msg call)
+                            (declare (ignore call))
+                            (car (cl-grpc:grpc-call backend-channel
+                                                    "/prop.Backend/WaitCancel"
+                                                    msg nil nil nil))))))
+              (frontend-server (cl-grpc::start-grpc-server-instance "127.0.0.1:0"))
+              (frontend-addr (format nil "127.0.0.1:~D" (cl-grpc:server-port frontend-server)))
+              (frontend-pool (cl-grpc:make-thread-pool :max-threads 4))
+              (frontend-disp (bordeaux-threads:make-thread
+                              (lambda ()
+                                (cl-grpc:dispatch-requests
+                                 frontend-methods frontend-server :thread-pool frontend-pool)))))
+         (unwind-protect
+              (cl-grpc:with-insecure-channel (ch frontend-addr)
+                ;; 1. Remaining deadline propagates automatically when omitted downstream.
+                (assert-eql :grpc-status-deadline-exceeded
+                            (status-of
+                             (lambda ()
+                               (cl-grpc:grpc-call
+                                ch "/prop.Frontend/CallBackend"
+                                (cl-grpc::string-to-utf8 "slow")
+                                (cl-grpc:make-context :deadline 0.22d0)
+                                nil nil))))
+                (assert-true frontend-saw-current-call)
+                (assert-true (and backend-observed-deadline
+                                  (> backend-observed-deadline 0.0d0)
+                                  (< backend-observed-deadline 0.22d0)))
+                ;; 2. Opt-out via :propagate nil does not forward parent deadline.
+                (setf backend-observed-deadline nil)
+                (let ((resp (cl-grpc:grpc-call
+                             ch "/prop.Frontend/CallBackendNoProp"
+                             (cl-grpc::string-to-utf8 "fast")
+                             (cl-grpc:make-context :deadline 2.0d0)
+                             nil nil)))
+                  (assert-equal "fast" (cl-grpc::utf8-to-string (car resp)))
+                  (assert-true (< backend-observed-deadline 0.0d0)))
+                ;; 3. Cancelling parent call immediately propagates RST_STREAM(CANCEL)
+                ;;    to the in-flight downstream backend call.
+                (let ((ac (cl-grpc:grpc-async-call
+                           ch "/prop.Frontend/CallWaitCancel"
+                           (cl-grpc::string-to-utf8 "wait")
+                           nil nil nil)))
+                  (bordeaux-threads:wait-on-semaphore backend-entered)
+                  (cl-grpc:cancel-call ac)
+                  (assert-eql :grpc-status-cancelled
+                              (status-of (lambda () (cl-grpc:async-call-wait ac))))
+                  (loop repeat 100
+                        until backend-observed-cancel
+                        do (sleep 0.01))
+                  (assert-true backend-observed-cancel)))
+           (bordeaux-threads:signal-semaphore backend-release)
+           (cl-grpc:close-channel backend-channel)
+           (cl-grpc:stop-grpc-server frontend-server :grace-period 0)
+           (bordeaux-threads:join-thread frontend-disp)
+           (cl-grpc:shutdown-thread-pool frontend-pool :wait-p t)
+           (cl-grpc:stop-grpc-server backend-server :grace-period 0)
+           (bordeaux-threads:join-thread backend-disp)
+           (cl-grpc:shutdown-thread-pool backend-pool :wait-p t)))
+    (cl-grpc:shutdown-grpc)))
+
+(deftest test-concurrent-stop-grpc-server-no-reentry (integration-suite)
+  "Verify concurrent stop-grpc-server calls during an active graceful drain
+wait for the first shutdown to complete instead of re-running Phases 1-3."
+  (let* ((entered (bordeaux-threads:make-semaphore))
+         (release (bordeaux-threads:make-semaphore))
+         (methods (list (cl-grpc::make-method-details
+                         :name "/drain.Test/Slow"
+                         :action (lambda (msg call)
+                                   (declare (ignore call))
+                                   (bordeaux-threads:signal-semaphore entered)
+                                   (bordeaux-threads:wait-on-semaphore release)
+                                   msg))))
+         (pool (cl-grpc:make-thread-pool :max-threads 4))
+         (server (cl-grpc::start-grpc-server-instance "127.0.0.1:0"))
+         (disp (bordeaux-threads:make-thread
+                (lambda ()
+                  (cl-grpc::dispatch-requests methods server :thread-pool pool))))
+         (address (format nil "127.0.0.1:~D" (cl-grpc::server-port server)))
+         (ch (cl-grpc:make-channel address)))
+    (unwind-protect
+         (let ((rpc-th (bordeaux-threads:make-thread
+                        (lambda ()
+                          (cl-grpc:grpc-call ch "/drain.Test/Slow"
+                                             (cl-grpc::string-to-utf8 "ok")
+                                             nil nil nil)))))
+           (bordeaux-threads:wait-on-semaphore entered)
+           (let ((s1 (bordeaux-threads:make-thread
+                      (lambda () (cl-grpc:stop-grpc-server server :grace-period 2.0d0))))
+                 (s2 (bordeaux-threads:make-thread
+                      (lambda ()
+                        (sleep 0.03)
+                        (cl-grpc:stop-grpc-server server :grace-period 2.0d0)))))
+             (sleep 0.12)
+             (bordeaux-threads:signal-semaphore release)
+             (let ((resp (bordeaux-threads:join-thread rpc-th)))
+               (assert-equal "ok" (cl-grpc::utf8-to-string (car resp))))
+             (assert-true (bordeaux-threads:join-thread s1))
+             (assert-true (bordeaux-threads:join-thread s2))
+             (assert-true (cl-grpc::grpc-server-stopped-p server))
+             (assert-false (cl-grpc::grpc-server-stopping-p server))))
+      (bordeaux-threads:signal-semaphore release)
+      (cl-grpc:close-channel ch)
+      (cl-grpc:stop-grpc-server server :grace-period 0)
+      (bordeaux-threads:join-thread disp)
+      (cl-grpc:shutdown-thread-pool pool :wait-p t))))
