@@ -13,9 +13,34 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
 
 - **RFC 7541 HPACK**: Static table, dynamic table with eviction and size updates, prefix integers, and full RFC 7541 Appendix B Huffman encoder & decoder.
 - **RFC 7540 HTTP/2**: Binary framing, multiplexed streams over a persistent connection, `HEADERS` + `CONTINUATION` reassembly, `DATA` frame splitting, `SETTINGS` (with client `SETTINGS_MAX_CONCURRENT_STREAMS` enforcement), `PING`/`PING ACK` keepalive (`:keepalive-time`, `:keepalive-timeout`, `:keepalive-permit-without-calls`) and `:idle-timeout`, asynchronous control-frame writing (preventing reader-thread write-lock deadlocks), `WINDOW_UPDATE` connection & stream flow control, `RST_STREAM`, and two-phase `GOAWAY` graceful shutdown (`stop-grpc-server :grace-period`).
-- **Pure-Lisp gRPC `gzip` Compression**: Full RFC 1951 DEFLATE (stored, fixed Huffman, and dynamic Huffman inflate; LZ77 + fixed Huffman deflate with stored fallback) and RFC 1952 gzip codec with CRC-32/ISIZE validation and streaming `*max-receive-message-size*` zip-bomb protection. Advertises `grpc-accept-encoding: identity,gzip` and supports channel-level (`:compression :gzip`), server-level (`:compression :gzip`), global (`*default-compression*`), and per-call (`make-context :compression :gzip`) compression.
+- **Pure-Lisp gRPC `gzip` Compression**: Full RFC 1951 DEFLATE (stored, fixed
+  Huffman, and dynamic Huffman inflate; LZ77 with per-block optimal selection
+  among dynamic Huffman BTYPE=2 via Package-Merge + RLE, fixed Huffman BTYPE=1,
+  and stored BTYPE=0 blocks) and RFC 1952 gzip codec with CRC-32/ISIZE
+  validation and streaming `*max-receive-message-size*` zip-bomb protection.
+  Advertises `grpc-accept-encoding: identity,gzip` and supports channel-level
+  (`:compression :gzip`), server-level (`:compression :gzip`), global
+  (`*default-compression*`), and per-call (`make-context :compression :gzip`)
+  compression.
 
-- **Pluggable Transport Layer**: Generic `transport` protocol (`transport-read-exact`, `transport-write-all`, `transport-close`, `transport-open-p`) with SBCL TCP (`sb-bsd-sockets`), Unix domain sockets (`unix:/path`, `unix:///path`, `make-unix-transport`, `make-unix-listener`), and an in-memory `pipe-transport` for unit testing. Custom transports (such as TLS) can be plugged in via `make-channel :transport-factory ... :scheme "https"` on clients and by specializing `server-credentials-valid-p` / `server-credentials-handshake` on servers.
+- **Pluggable Name Resolution & Client-Side Load Balancing**: Extensible
+  resolver registry (`register-resolver`, `unregister-resolver`,
+  `find-resolver`, `resolve-target`) with built-in `dns:///host:port`
+  (dual-stack IPv6 + IPv4 `getaddrinfo`), multi-endpoint `ipv4:h1:p1,h2:p2` and
+  `ipv6:[::1]:p1,[::1]:p2`, `unix:/path`, and plain `host:port`. Channels
+  manage a subchannel pool (`channel-connectivity-state` across `:idle`,
+  `:connecting`, `:ready`, `:transient-failure`, `:shutdown`) with jittered
+  exponential reconnect backoff and `:pick-first` / `:round-robin` load
+  balancing (`:load-balancing-policy` on `make-channel`).
+- **Pluggable Transport Layer**: Generic `transport` protocol
+  (`transport-read-exact`, `transport-write-all`, `transport-close`,
+  `transport-open-p`) with native dual-stack IPv6/IPv4 TCP and Unix domain
+  socket (`unix:/path`, `unix:///path`, `make-unix-transport`,
+  `make-unix-listener`) backends on both SBCL (`sb-bsd-sockets`) and Clozure CL
+  (`ccl:make-socket`), plus an in-memory `pipe-transport` for unit testing.
+  Custom transports (such as TLS) can be plugged in via `make-channel
+  :transport-factory ... :scheme "https"` on clients and by specializing
+  `server-credentials-valid-p` / `server-credentials-handshake` on servers.
 - **gRPC Wire Protocol & API Parity with `#:grpc`** (see [Differences from `#:grpc`](#differences-from-grpc) for what is not covered):
   - Unary, server-streaming, client-streaming, and bidirectional-streaming RPCs.
   - Synchronous and non-blocking asynchronous calls (`:callback`, `grpc-async-call`, `async-call-wait`, `async-call-ready-p`).
@@ -29,7 +54,11 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
 The exported names, argument lists, conditions (`grpc-call-error`, `proto-call-error`, `grpc-server-abort`), metadata format and return values match package `grpc`, so code moves over by changing the package. What differs:
 
 - **TLS/SSL (`with-ssl-channel`) is not built in.** Plaintext `h2c` is built in while `with-ssl-channel` signals an error when run. A custom TLS transport can be supplied via `make-channel :transport-factory ... :scheme "https"` (and `server-credentials-valid-p` / `server-credentials-handshake` on servers).
-- **Targets.** `host:port`, `[ipv6]:port`, `dns:///host:port`, `ipv4:`, `ipv6:`, `unix:/path`, and `unix:///path` are understood. A host without a port is not accepted. Host names resolve to IPv4 only and `localhost` means `127.0.0.1`.
+- **Targets.** `host:port`, `[ipv6]:port`, `dns:///host:port`,
+  `ipv4:h1:p1,h2:p2`, `ipv6:[::1]:p1,[::1]:p2`, `unix:/path`, `unix:///path`,
+  and custom schemes registered with `register-resolver` are supported. Host
+  names resolve both IPv6 and IPv4 addresses via `getaddrinfo` with automatic
+  connect fallback.A host without a port is not accepted.
 - **Both libraries in one image.** The C-core `#:grpc` package sets the `cl-protobufs` RPC hooks when it loads, so it owns the global hooks whenever it is present. Wrap client code that calls generated stubs on a `cl-grpc` channel in `with-cl-protobufs-rpc`. `cl-grpc` rebinds the hooks itself on the threads it creates (server handlers and asynchronous callbacks), so stubs called there reach `cl-grpc` without further wrapping.
 - **Initial metadata is sent with the first response message** (or folded into a Trailers-Only response), not before the handler runs, so that a handler can still call `send-initial-metadata` with its own metadata.
 - **Handler errors.** An error other than `grpc-server-abort` no longer escapes the handler thread: the client gets `INTERNAL` with a generic message and the condition is passed to `*on-handler-error*`. A `grpc-call-error` (for example from an oversized request, or from a nested call) is forwarded with its own status.
@@ -58,9 +87,10 @@ Set these globally (`setf`): most are read on threads `cl-grpc` creates, which d
 - `gzip.lisp` — pure-Lisp RFC 1951 DEFLATE and RFC 1952 gzip codec
 - `thread-pool.lisp` — `bordeaux-threads` worker pool
 - `hpack.lisp` — RFC 7541 HPACK & Huffman codec
-- `transport.lisp` — `transport` protocol, SBCL `tcp-transport` / Unix domain sockets / `tcp-listener`, `pipe-transport`
+- `transport.lisp` — `transport` protocol, dual-stack SBCL & CCL `tcp-transport` / Unix domain sockets / `tcp-listener`, `pipe-transport`
 - `framing.lisp` — gRPC length-prefixed framing, compression headers, metadata & status mapping
 - `http2.lisp` — RFC 7540 HTTP/2 framing, stream multiplexing, and flow control
+- `resolver.lisp` — pluggable name resolver registry, subchannel connectivity states & jittered exponential backoff, `:pick-first` & `:round-robin` load balancing
 - `client.lisp` — `channel`, `call`, `async-call`, `grpc-call`, streaming client operations
 - `server.lisp` — `grpc-server`, acceptor loop, `dispatch-requests`, `run-grpc-server`, generic server-credentials hooks
 - `protobuf-integration.lisp` — `cl-protobufs` RPC stub integration

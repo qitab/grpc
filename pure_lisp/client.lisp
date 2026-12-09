@@ -44,7 +44,8 @@
 ;;; Client Channel
 
 (defstruct (channel (:constructor %make-channel))
-  "gRPC client channel multiplexing RPC streams over a persistent HTTP/2 connection."
+  "gRPC client channel multiplexing RPC streams over one or more HTTP/2
+subchannel connections managed by a SUBCHANNEL-POOL."
   (target "" :type string)
   (authority "" :type string)
   (scheme "http" :type string)
@@ -59,15 +60,10 @@
   (base-headers nil :type list)
   (gzip-base-headers nil :type list)
   (transport-factory #'make-tcp-transport :type function)
+  (load-balancing-policy :pick-first :type keyword)
+  (subchannel-pool nil :type (or null subchannel-pool))
   (lock (bordeaux-threads:make-lock "cl-grpc-channel-lock"))
-  (connect-condvar (make-condvar :name "cl-grpc-channel-connect-cv"))
-  (connecting-p nil :type boolean)
-  (connect-generation 0 :type fixnum)
-  (last-connect-error nil)
   (connection nil :type (or null http2-connection))
-  ;; Connections that stopped accepting new streams (GOAWAY, stream IDs used up)
-  ;; while calls were still in flight on them.
-  (draining-connections nil :type list)
   (closed-p nil :type boolean))
 
 (defun make-channel (target &key (transport-factory #'make-tcp-transport)
@@ -78,22 +74,24 @@
                                  (keepalive-timeout 20)
                                  keepalive-permit-without-calls
                                  idle-timeout
-                                 (write-timeout *write-timeout*))
-  "Creates a gRPC CHANNEL targeting TARGET (e.g. \"localhost:50051\" or
-\"unix:/tmp/service.sock\"). TRANSPORT-FACTORY takes TARGET and returns an open
-TRANSPORT instance (defaults to MAKE-TCP-TRANSPORT; supply a custom factory for
-TLS or in-memory transports). COMPRESSION may be NIL, :IDENTITY, or :GZIP.
-KEEPALIVE-TIME, KEEPALIVE-TIMEOUT, KEEPALIVE-PERMIT-WITHOUT-CALLS, IDLE-TIMEOUT,
-and WRITE-TIMEOUT configure HTTP/2 keepalive PINGs, idle connection closure,
-and transport write timeouts (in seconds)."
+                                 (write-timeout *write-timeout*)
+                                 (load-balancing-policy :pick-first)
+                                 (initial-backoff *subchannel-initial-backoff*)
+                                 (max-backoff *subchannel-max-backoff*)
+                                 (backoff-multiplier *subchannel-backoff-multiplier*)
+                                 (backoff-jitter *subchannel-backoff-jitter*))
+  "Creates a gRPC CHANNEL targeting TARGET (e.g. \"localhost:50051\",
+\"dns:///host:50051\", \"ipv4:h1:p1,h2:p2\", \"ipv6:[::1]:p1,[::1]:p2\", or
+\"unix:/tmp/service.sock\"). TRANSPORT-FACTORY takes an endpoint address and
+returns an open TRANSPORT instance (defaults to MAKE-TCP-TRANSPORT; supply a
+custom factory for TLS or in-memory transports). COMPRESSION may be NIL,
+:IDENTITY, or :GZIP. KEEPALIVE-TIME, KEEPALIVE-TIMEOUT,
+KEEPALIVE-PERMIT-WITHOUT-CALLS, IDLE-TIMEOUT, and WRITE-TIMEOUT configure
+HTTP/2 keepalive PINGs, idle connection closure, and transport write timeouts
+(in seconds). LOAD-BALANCING-POLICY may be :PICK-FIRST (default) or
+:ROUND-ROBIN."
   (let* ((comp (normalize-compression compression))
-         (auth (or authority
-                   (if (unix-socket-address-p target)
-                       "localhost"
-                       (multiple-value-bind (host port ipv6-p) (parse-host-port target)
-                         (if ipv6-p
-                             (format nil "[~A]:~D" host port)
-                             (format nil "~A:~D" host port))))))
+         (auth (or authority (default-target-authority target)))
          (scheme-hdr (cond ((string= scheme "http") *grpc-header-scheme-http*)
                            ((string= scheme "https") *grpc-header-scheme-https*)
                            (t (cons ":scheme" scheme))))
@@ -112,19 +110,46 @@ and transport write timeouts (in seconds)."
                           *grpc-header-te-trailers*
                           *grpc-header-user-agent*
                           *grpc-header-encoding-gzip*
-                          *grpc-header-accept-encoding*)))
-    (%make-channel :target target
-                   :authority auth
-                   :scheme scheme
-                   :compression comp
-                   :keepalive-time keepalive-time
-                   :keepalive-timeout keepalive-timeout
-                   :keepalive-permit-without-calls (not (null keepalive-permit-without-calls))
-                   :idle-timeout idle-timeout
-                   :write-timeout write-timeout
-                   :base-headers base
-                   :gzip-base-headers gzip-base
-                   :transport-factory transport-factory)))
+                          *grpc-header-accept-encoding*))
+         (ch (%make-channel :target target
+                            :authority auth
+                            :scheme scheme
+                            :compression comp
+                            :keepalive-time keepalive-time
+                            :keepalive-timeout keepalive-timeout
+                            :keepalive-permit-without-calls
+                            (not (null keepalive-permit-without-calls))
+                            :idle-timeout idle-timeout
+                            :write-timeout write-timeout
+                            :base-headers base
+                            :gzip-base-headers gzip-base
+                            :transport-factory transport-factory
+                            :load-balancing-policy load-balancing-policy)))
+    (setf (channel-subchannel-pool ch)
+          (make-subchannel-pool
+           target transport-factory
+           :policy load-balancing-policy
+           :initial-backoff initial-backoff
+           :max-backoff max-backoff
+           :backoff-multiplier backoff-multiplier
+           :backoff-jitter backoff-jitter
+           :keepalive-time keepalive-time
+           :keepalive-timeout keepalive-timeout
+           :keepalive-permit-without-calls keepalive-permit-without-calls
+           :idle-timeout idle-timeout
+           :write-timeout write-timeout
+           :on-close (lambda (c) (%channel-on-connection-close ch c))))
+    ch))
+
+(defun channel-connectivity-state (channel)
+  "Returns the aggregate connectivity state of CHANNEL (:IDLE, :CONNECTING,
+:READY, :TRANSIENT-FAILURE, or :SHUTDOWN)."
+  (declare (type channel channel))
+  (cond
+    ((channel-closed-p channel) :shutdown)
+    ((channel-subchannel-pool channel)
+     (subchannel-pool-connectivity-state (channel-subchannel-pool channel)))
+    (t :idle)))
 
 (defun %channel-request-headers (channel method-name timeout metadata compression)
   "Returns HTTP/2 request headers for METHOD-NAME on CHANNEL, reusing CHANNEL's
@@ -146,168 +171,56 @@ precomputed base header tail when TIMEOUT and METADATA are absent."
 not retained."
   (bordeaux-threads:with-lock-held ((channel-lock channel))
     (when (eq (channel-connection channel) conn)
-      (setf (channel-connection channel) nil))
-    (setf (channel-draining-connections channel)
-          (delete conn (channel-draining-connections channel)))))
+      (setf (channel-connection channel) nil))))
 
 (defun ensure-channel-connection (channel &key deadline cancel-token)
-  "Returns an HTTP2-CONNECTION of CHANNEL that accepts new streams, connecting
-lazily. Releases CHANNEL's lock across blocking transport connect and HTTP/2
-handshake with single-flight coalescing so concurrent callers share one
-in-flight connect and CLOSE-CHANNEL never stalls."
+  "Returns an HTTP2-CONNECTION of CHANNEL that accepts new streams, resolving
+and connecting lazily through CHANNEL's SUBCHANNEL-POOL according to its load
+balancing policy. Releases locks across blocking transport connect and HTTP/2
+handshake with single-flight coalescing per subchannel and honors DEADLINE and
+CANCEL-TOKEN."
   (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
     (error 'grpc-call-error
            :call-error :grpc-status-cancelled
            :status-message "Call cancelled"))
-  ;; Lock-free fast path for the steady state when an active connection exists.
-  (let ((fast-conn (channel-connection channel)))
-    (when (and fast-conn
-               (not (channel-closed-p channel))
-               (http2-connection-accepting-streams-p fast-conn))
-      (return-from ensure-channel-connection fast-conn)))
-  (loop
+  ;; Lock-free fast path for :pick-first steady state.
+  (when (eq (channel-load-balancing-policy channel) :pick-first)
+    (let ((fast-conn (channel-connection channel)))
+      (when (and fast-conn
+                 (not (channel-closed-p channel))
+                 (http2-connection-accepting-streams-p fast-conn))
+        (return-from ensure-channel-connection fast-conn))))
+  (when (channel-closed-p channel)
+    (error 'grpc-call-error
+           :call-error :grpc-status-unavailable
+           :status-message "Channel is closed"))
+  (let* ((pool (channel-subchannel-pool channel))
+         (conn (subchannel-pool-pick-connection pool
+                                                :deadline deadline
+                                                :cancel-token cancel-token)))
+    (bordeaux-threads:with-lock-held ((channel-lock channel))
+      (if (channel-closed-p channel)
+          (setf (channel-connection channel) nil)
+          (setf (channel-connection channel) conn)))
+    (when (channel-closed-p channel)
+      (error 'grpc-call-error
+             :call-error :grpc-status-unavailable
+             :status-message "Channel is closed"))
     (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
       (error 'grpc-call-error
              :call-error :grpc-status-cancelled
              :status-message "Call cancelled"))
-    (let ((stale-conn-to-close nil)
-          (do-connect-p nil))
-      (%with-cancel-token-waker
-          (cancel-token
-           (lambda ()
-             (bordeaux-threads:with-lock-held ((channel-lock channel))
-               (condvar-broadcast (channel-connect-condvar channel)))))
-        (bordeaux-threads:with-lock-held ((channel-lock channel))
-          (loop
-            (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-              (error 'grpc-call-error
-                     :call-error :grpc-status-cancelled
-                     :status-message "Call cancelled"))
-            (when (channel-closed-p channel)
-              (error 'grpc-call-error
-                     :call-error :grpc-status-unavailable
-                     :status-message "Channel is closed"))
-            (let ((conn (channel-connection channel)))
-              (when (and conn (http2-connection-accepting-streams-p conn))
-                (return-from ensure-channel-connection conn))
-              (if (channel-connecting-p channel)
-                  (let ((gen (channel-connect-generation channel))
-                        (wait-timeout nil))
-                    (when deadline
-                      (let ((rem (- deadline (monotonic-time-seconds))))
-                        (when (<= rem 0.0d0)
-                          (error 'grpc-call-error
-                                 :call-error :grpc-status-deadline-exceeded
-                                 :status-message "Deadline exceeded waiting for channel connect"))
-                        (setf wait-timeout (max 0.001d0 rem))))
-                    (condvar-wait (channel-connect-condvar channel)
-                                  (channel-lock channel)
-                                  :timeout wait-timeout)
-                    (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-                      (error 'grpc-call-error
-                             :call-error :grpc-status-cancelled
-                             :status-message "Call cancelled"))
-                    (when (channel-closed-p channel)
-                      (error 'grpc-call-error
-                             :call-error :grpc-status-unavailable
-                             :status-message "Channel is closed"))
-                    (let ((after-conn (channel-connection channel)))
-                      (when (and after-conn (http2-connection-accepting-streams-p after-conn))
-                        (return-from ensure-channel-connection after-conn)))
-                    (when (and (/= gen (channel-connect-generation channel))
-                               (channel-last-connect-error channel))
-                      (error (channel-last-connect-error channel))))
-                  (progn
-                    (when conn
-                      (setf (channel-connection channel) nil)
-                      (cond
-                        ((http2-connection-closed-p conn))
-                        ((zerop (http2-connection-stream-count conn))
-                         (setf stale-conn-to-close conn))
-                        (t
-                         (push conn (channel-draining-connections channel)))))
-                    (setf (channel-draining-connections channel)
-                          (delete-if #'http2-connection-closed-p
-                                     (channel-draining-connections channel))
-                          (channel-connecting-p channel) t
-                          (channel-last-connect-error channel) nil
-                          do-connect-p t)
-                    (return)))))))
-      (when stale-conn-to-close
-        (close-http2-connection stale-conn-to-close :send-goaway-p nil :wait-p nil))
-      (when do-connect-p
-        (let ((new-conn nil)
-              (connect-err nil)
-              (abort-conn nil)
-              (closed-during-connect-p nil))
-          (unwind-protect
-               (handler-case
-                   (let ((transport (funcall (channel-transport-factory channel)
-                                             (channel-target channel))))
-                     (if (channel-closed-p channel)
-                         (progn
-                           (ignore-errors (transport-close transport))
-                           (setf closed-during-connect-p t))
-                         (setf new-conn
-                               (start-http2-client-connection
-                                transport
-                                :on-close (lambda (c) (%channel-on-connection-close channel c))
-                                :keepalive-time (channel-keepalive-time channel)
-                                :keepalive-timeout (channel-keepalive-timeout channel)
-                                :keepalive-permit-without-calls
-                                (channel-keepalive-permit-without-calls channel)
-                                :idle-timeout (channel-idle-timeout channel)
-                                :write-timeout (channel-write-timeout channel)))))
-                 (error (e)
-                   (setf connect-err
-                         (make-condition 'grpc-call-error
-                                         :call-error :grpc-status-unavailable
-                                         :status-message
-                                         (format nil "Failed to connect to ~A: ~A"
-                                                 (channel-target channel) e)))))
-            (progn
-              (bordeaux-threads:with-lock-held ((channel-lock channel))
-                (setf (channel-connecting-p channel) nil)
-                (incf (channel-connect-generation channel))
-                (cond
-                  ((channel-closed-p channel)
-                   (setf abort-conn new-conn
-                         new-conn nil
-                         closed-during-connect-p t))
-                  (new-conn
-                   (setf (channel-connection channel) new-conn
-                         (channel-last-connect-error channel) nil))
-                  (t
-                   (setf (channel-last-connect-error channel) connect-err)))
-                (condvar-broadcast (channel-connect-condvar channel)))
-              (when abort-conn
-                (close-http2-connection abort-conn :send-goaway-p t :wait-p t))))
-          (when closed-during-connect-p
-            (error 'grpc-call-error
-                   :call-error :grpc-status-unavailable
-                   :status-message "Channel is closed"))
-          (when connect-err
-            (error connect-err))
-          (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-            (error 'grpc-call-error
-                   :call-error :grpc-status-cancelled
-                   :status-message "Call cancelled"))
-          (return new-conn))))))
+    conn))
 
 (defun close-channel (channel)
-  "Closes CHANNEL and its underlying HTTP/2 connections without blocking on an
-in-flight connect attempt."
-  (let ((conns nil))
+  "Closes CHANNEL and all underlying HTTP/2 subchannel connections without
+blocking on an in-flight connect attempt."
+  (let ((pool (channel-subchannel-pool channel)))
     (bordeaux-threads:with-lock-held ((channel-lock channel))
       (setf (channel-closed-p channel) t
-            conns (channel-draining-connections channel)
-            (channel-draining-connections channel) nil)
-      (when (channel-connection channel)
-        (push (channel-connection channel) conns)
-        (setf (channel-connection channel) nil))
-      (condvar-broadcast (channel-connect-condvar channel)))
-    (dolist (conn conns)
-      (close-http2-connection conn :send-goaway-p t :wait-p t)))
+            (channel-connection channel) nil))
+    (when pool
+      (subchannel-pool-close pool)))
   t)
 
 (defmacro with-insecure-channel ((bound-channel address) &body body)

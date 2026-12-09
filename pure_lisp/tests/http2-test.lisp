@@ -865,7 +865,7 @@ reserved header checks."
   (assert-true (cl-grpc::reserved-http2-or-grpc-header-p "GRPC-STATUS"))
   (assert-true (cl-grpc::reserved-http2-or-grpc-header-p "Content-Type")))
 
-#+sbcl
+#+(or sbcl ccl)
 (deftest test-grpc-gzip-end-to-end (http2-suite)
   "Verify gRPC gzip compression end-to-end over HTTP/2 (client->server,
 server->client, bidirectional, and zip-bomb limit)."
@@ -914,11 +914,13 @@ server->client, bidirectional, and zip-bomb limit)."
       (cl-grpc:stop-grpc-server server)
       (bordeaux-threads:join-thread disp-thread))))
 
-#+sbcl
+#+(or sbcl ccl)
 (deftest test-unix-domain-socket-grpc (http2-suite)
   "Verify cl-grpc server and client over a Unix domain socket (unix:/path)."
-  (let* ((tmp-dir (or (sb-ext:posix-getenv "TEST_TMPDIR")
-                      (sb-ext:posix-getenv "TMPDIR")
+  (let* ((tmp-dir (or #+sbcl (sb-ext:posix-getenv "TEST_TMPDIR")
+                      #+sbcl (sb-ext:posix-getenv "TMPDIR")
+                      #+ccl (ccl:getenv "TEST_TMPDIR")
+                      #+ccl (ccl:getenv "TMPDIR")
                       "/tmp"))
          (sock-path (format nil "~A/cl_grpc_uds_~D.sock"
                             tmp-dir (get-universal-time)))
@@ -942,6 +944,92 @@ server->client, bidirectional, and zip-bomb limit)."
         (cl-grpc:stop-grpc-server server)
         (bordeaux-threads:join-thread disp-thread)
         (ignore-errors (delete-file sock-path))))))
+
+(deftest test-gzip-dynamic-huffman-btype2 (http2-suite)
+  "Verify dynamic Huffman (BTYPE=2) emission, size reduction versus fixed
+Huffman, Package-Merge length limiting (<=15 lit/dist, <=7 code-length),
+zero-match literals, multi-block streams, and boundary lengths."
+  ;; 1. Skewed 4-symbol payload (high entropy per 3-byte window -> few matches,
+  ;;    huge dynamic Huffman win: ~2 bits/byte vs 8 bits/byte for fixed Huffman!)
+  (let* ((alphabet #(65 66 67 68))
+         (n 8192)
+         (skewed (cl-grpc::make-octet-vector n))
+         (x #x9E3779B9))
+    (dotimes (i n)
+      (setf x (logand #xFFFFFFFF (+ (* x 1664525) 1013904223)))
+      (let ((r (ldb (byte 8 24) x)))
+        (setf (aref skewed i)
+              (cond ((< r 160) (aref alphabet 0))
+                    ((< r 220) (aref alphabet 1))
+                    ((< r 245) (aref alphabet 2))
+                    (t (aref alphabet 3))))))
+    (let ((gz (cl-grpc:gzip-compress skewed)))
+      ;; Byte 10 bits 1..2 encode BTYPE of the first DEFLATE block; must be 2!
+      (assert-eql 2 (logand (ash (aref gz 10) -1) 3))
+      ;; Dynamic Huffman compresses 8 KiB skewed 4-symbol stream to well under 3 KiB
+      ;; (fixed Huffman would be ~8 KiB).
+      (assert-true (< (length gz) 3200))
+      (assert-equalp skewed (cl-grpc:gzip-decompress gz))))
+  ;; 2. Structured JSON-like payload emits BTYPE=2 and shrinks significantly
+  (let* ((json-like
+           (cl-grpc::string-to-utf8
+            (with-output-to-string (s)
+              (dotimes (i 200)
+                (format s "{\"id\":~D,\"status\":\"OK\",\"msg\":\"item-~D\",\"tags\":[\"a\",\"b\"]}~%"
+                        i (* i 7))))))
+         (gz (cl-grpc:gzip-compress json-like)))
+    (assert-eql 2 (logand (ash (aref gz 10) -1) 3))
+    (assert-equalp json-like (cl-grpc:gzip-decompress gz)))
+  ;; 3. Extreme Fibonacci-like skewed frequencies: forces Package-Merge 15-bit
+  ;;    length limiting (unbounded Huffman tree depth would be 19 > 15!).
+  (let ((fib-freqs (make-array 286 :element-type 'fixnum :initial-element 0)))
+    (loop with a = 1
+          with b = 1
+          for sym from 0 below 22
+          do (setf (aref fib-freqs sym) a)
+             (psetf a b b (+ a b)))
+    (let ((lens (cl-grpc::%compute-huffman-lengths fib-freqs 286 15)))
+      (dotimes (i 22)
+        (assert-true (<= 1 (aref lens i) 15)))
+      ;; Verify exact Kraft equality and decoder acceptance
+      (assert-true (cl-grpc::deflate-huffman-p
+                    (cl-grpc::%build-deflate-huffman lens 286 t)))))
+  ;; 4. Code-length alphabet 7-bit limiting (19 symbols with skewed weights)
+  (let ((cl-freqs (make-array 19 :element-type 'fixnum :initial-element 0)))
+    (loop with a = 1
+          with b = 1
+          for sym from 0 below 19
+          do (setf (aref cl-freqs sym) a)
+             (psetf a b b (+ a b)))
+    (let ((cl-lens (cl-grpc::%compute-huffman-lengths cl-freqs 19 7 :must-be-complete-p t)))
+      (dotimes (i 19)
+        (assert-true (<= 1 (aref cl-lens i) 7)))
+      (assert-true (cl-grpc::deflate-huffman-p
+                    (cl-grpc::%build-deflate-huffman cl-lens 19 nil)))))
+  ;; 5. Mixed multi-block stream (> 130 KiB: compressible + random + compressible)
+  (let* ((part1 (cl-grpc::string-to-utf8
+                 (with-output-to-string (s)
+                   (loop repeat 2000 do (write-string "block-one-dynamic-huffman-text! " s)))))
+         (part2 (let ((v (cl-grpc::make-octet-vector 70000))
+                      (x #xCAFEBABE))
+                  (dotimes (i 70000)
+                    (setf x (logand #xFFFFFFFF (+ (* x 1664525) 1013904223))
+                          (aref v i) (ldb (byte 8 16) x)))
+                  v))
+         (part3 (let ((v (cl-grpc::make-octet-vector 40000)))
+                  (dotimes (i 40000)
+                    (setf (aref v i) (+ 65 (mod (* i 17) 5))))
+                  v))
+         (mixed (cl-grpc::concatenate-byte-vectors (list part1 part2 part3)))
+         (gz (cl-grpc:gzip-compress mixed)))
+    (assert-equalp mixed (cl-grpc:gzip-decompress gz)))
+  ;; 6. Boundary lengths (0..4, 257..259, 65270, 65535, 65536)
+  (dolist (sz '(0 1 2 3 4 257 258 259 1024 65270 65535 65536))
+    (let ((buf (cl-grpc::make-octet-vector sz)))
+      (dotimes (i sz)
+        (setf (aref buf i) (mod (+ (ash i -3) (* i 3)) 16)))
+      (let ((gz (cl-grpc:gzip-compress buf)))
+        (assert-equalp buf (cl-grpc:gzip-decompress gz))))))
 
 (deftest test-incremental-grpc-message-buffer-allocation (http2-suite)
   "Verify a huge declared gRPC message length prefix does not eagerly allocate

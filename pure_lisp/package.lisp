@@ -21,12 +21,14 @@
    #:channel-p
    #:make-channel
    #:close-channel
+   #:channel-connectivity-state
    #:with-insecure-channel
    #:with-ssl-channel
    #:transport
    #:tcp-transport
    #:make-tcp-transport
    #:make-unix-transport
+   #:resolve-host-addresses
    #:transport-read-exact
    #:transport-write-all
    #:transport-close
@@ -40,6 +42,20 @@
    #:listener-accept
    #:listener-close
    #:listener-port
+
+   ;; Name Resolution & Load Balancing
+   #:register-resolver
+   #:unregister-resolver
+   #:find-resolver
+   #:resolve-target
+   #:subchannel
+   #:subchannel-p
+   #:subchannel-address
+   #:subchannel-state
+   #:*subchannel-initial-backoff*
+   #:*subchannel-max-backoff*
+   #:*subchannel-backoff-multiplier*
+   #:*subchannel-backoff-jitter*
 
    ;; Compression (RFC 1952 gzip / RFC 1951 DEFLATE)
    #:*default-compression*

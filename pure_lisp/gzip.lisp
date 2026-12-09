@@ -400,7 +400,7 @@ Signals GZIP-SIZE-LIMIT-ERROR if output would exceed MAX-OUTPUT-SIZE."
                        start)))
       (values (growable-to-octet-vector out) consumed))))
 
-;;; DEFLATE Compressor (RFC 1951: LZ77 + Fixed Huffman with Stored Fallback)
+;;; DEFLATE Compressor (RFC 1951: LZ77 + Dynamic/Fixed Huffman + Stored Blocks)
 
 (defparameter *fixed-lit-codes*
   (let ((codes (make-array 288 :element-type 'fixnum))
@@ -424,6 +424,55 @@ Signals GZIP-SIZE-LIMIT-ERROR if output would exceed MAX-OUTPUT-SIZE."
     (dotimes (i 30)
       (setf (aref codes i) (%reverse-bits i 5)))
     codes))
+
+(defparameter *fixed-dist-lens*
+  (make-array 30 :element-type 'fixnum :initial-element 5)
+  "Fixed Huffman distance code lengths (5 bits for all 30 RFC 1951 codes).")
+
+(defparameter *deflate-len-to-idx*
+  (let ((tbl (make-array 259 :element-type 'fixnum :initial-element 0)))
+    (loop for mlen from 3 to 258
+          do (let ((idx 28))
+               (unless (= mlen 258)
+                 (loop for i from 0 below 28
+                       when (< mlen (aref *deflate-length-base* (1+ i)))
+                         do (setf idx i)
+                            (return)))
+               (setf (aref tbl mlen) idx)))
+    tbl)
+  "Lookup table mapping LZ77 match length (3..258) to RFC 1951 length code index (0..28).")
+
+(defparameter *deflate-dist-to-idx-small*
+  (let ((tbl (make-array 257 :element-type 'fixnum :initial-element 0)))
+    (loop for dist from 1 to 256
+          do (let ((idx 15))
+               (loop for i from 0 below 15
+                     when (< dist (aref *deflate-dist-base* (1+ i)))
+                       do (setf idx i)
+                          (return))
+               (setf (aref tbl dist) idx)))
+    tbl)
+  "Lookup table mapping small LZ77 distances (1..256) to RFC 1951 distance code index (0..15).")
+
+(defparameter *deflate-dist-to-idx-large*
+  (let ((tbl (make-array 256 :element-type 'fixnum :initial-element 0)))
+    (loop for slot from 2 below 256
+          do (let ((dist (1+ (ash slot 7)))
+                   (idx 29))
+               (loop for i from 16 below 29
+                     when (< dist (aref *deflate-dist-base* (1+ i)))
+                       do (setf idx i)
+                          (return))
+               (setf (aref tbl slot) idx)))
+    tbl)
+  "Lookup table mapping (ash (1- dist) -7) for distances > 256 to RFC 1951 distance index.")
+
+(declaim (inline %deflate-dist-index))
+(defun %deflate-dist-index (dist)
+  (declare (type fixnum dist))
+  (if (<= dist 256)
+      (aref *deflate-dist-to-idx-small* dist)
+      (aref *deflate-dist-to-idx-large* (ash (1- dist) -7))))
 
 (defstruct (bit-writer (:constructor %make-bit-writer))
   (out (make-growable-octet-vector 128))
@@ -454,76 +503,322 @@ Signals GZIP-SIZE-LIMIT-ERROR if output would exceed MAX-OUTPUT-SIZE."
     (setf (bit-writer-bit-buf bw) 0
           (bit-writer-bit-count bw) 0)))
 
-(defun %encode-length-symbol (bw match-len lit-codes lit-lens)
-  (declare (type bit-writer bw) (type fixnum match-len)
-           (type (simple-array fixnum (288)) lit-codes lit-lens))
+(defun %bw-write-stored-block (bw vec start end final-p)
+  "Writes VEC[START..END) (length <= 65535) to BW as an RFC 1951 BTYPE=0 stored
+block, setting the BFINAL bit when FINAL-P is true."
+  (declare (type bit-writer bw) (type octet-vector vec) (type fixnum start end))
+  (let* ((len (- end start))
+         (nlen (logand #xFFFF (lognot len)))
+         (out (bit-writer-out bw)))
+    (%bw-write-bits bw (if final-p 1 0) 1)
+    (%bw-write-bits bw 0 2)
+    (%bw-flush bw)
+    (vector-push-extend (logand len #xFF) out)
+    (vector-push-extend (logand (ash len -8) #xFF) out)
+    (vector-push-extend (logand nlen #xFF) out)
+    (vector-push-extend (logand (ash nlen -8) #xFF) out)
+    (loop for i of-type fixnum from start below end
+          do (vector-push-extend (aref vec i) out))))
+
+;;; Length-Limited Canonical Huffman Construction (Package-Merge)
+
+(defun %pm-collect-leaves (node lengths)
+  "Increments LENGTHS[sym] for each leaf symbol reachable from package NODE."
+  (if (integerp node)
+      (incf (aref lengths node))
+      (progn
+        (%pm-collect-leaves (car node) lengths)
+        (%pm-collect-leaves (cdr node) lengths))))
+
+(defun %pm-merge-sorted (a b)
+  "Merges sorted lists A and B of (weight . payload) pairs ascending by weight."
+  (let* ((head (cons nil nil))
+         (tail head))
+    (loop while (and a b)
+          do (if (<= (caar a) (caar b))
+                 (setf (cdr tail) (list (car a))
+                       tail (cdr tail)
+                       a (cdr a))
+                 (setf (cdr tail) (list (car b))
+                       tail (cdr tail)
+                       b (cdr b))))
+    (when a (setf (cdr tail) a))
+    (when b (setf (cdr tail) b))
+    (cdr head)))
+
+(defun %compute-huffman-lengths (freqs num-symbols max-bits &key must-be-complete-p)
+  "Computes optimal RFC 1951 canonical Huffman code lengths for FREQS over
+NUM-SYMBOLS bounded by MAX-BITS using the Package-Merge algorithm. When
+MUST-BE-COMPLETE-P is true (required for the code-length alphabet), guarantees
+a complete tree even for 0 or 1 symbols."
+  (let ((lengths (make-array num-symbols :element-type 'fixnum :initial-element 0))
+        (active nil))
+    (dotimes (sym num-symbols)
+      (let ((f (aref freqs sym)))
+        (declare (type fixnum f))
+        (when (plusp f)
+          (push (cons f sym) active))))
+    (let ((k (length active)))
+      (cond
+        ((zerop k)
+         (when must-be-complete-p
+           (setf (aref lengths 0) 1
+                 (aref lengths 1) 1))
+         lengths)
+        ((= k 1)
+         (let ((sym (cdar active)))
+           (setf (aref lengths sym) 1)
+           (when must-be-complete-p
+             (setf (aref lengths (if (zerop sym) 1 0)) 1)))
+         lengths)
+        (t
+         (setf active (sort active
+                            (lambda (x y)
+                              (or (< (car x) (car y))
+                                  (and (= (car x) (car y))
+                                       (< (cdr x) (cdr y)))))))
+         (let ((row active))
+           (loop repeat (1- max-bits)
+                 do (let ((packages nil)
+                          (cur row))
+                      (loop while (cdr cur)
+                            do (let ((x (car cur))
+                                     (y (cadr cur)))
+                                 (push (cons (+ (car x) (car y))
+                                             (cons (cdr x) (cdr y)))
+                                       packages)
+                                 (setf cur (cddr cur))))
+                      (setf row (%pm-merge-sorted active (nreverse packages)))))
+           (loop repeat (- (* 2 k) 2)
+                 for item in row
+                 do (%pm-collect-leaves (cdr item) lengths)))
+         lengths)))))
+
+(defun %build-canonical-codes (lengths num-symbols max-bits)
+  "Builds bit-reversed RFC 1951 canonical Huffman codes up to MAX-BITS wide for
+LENGTHS[0..NUM-SYMBOLS)."
+  (let ((bl-count (make-array (1+ max-bits) :element-type 'fixnum :initial-element 0))
+        (next-code (make-array (1+ max-bits) :element-type 'fixnum :initial-element 0))
+        (codes (make-array num-symbols :element-type 'fixnum :initial-element 0)))
+    (dotimes (i num-symbols)
+      (let ((len (aref lengths i)))
+        (declare (type fixnum len))
+        (when (plusp len)
+          (incf (aref bl-count len)))))
+    (let ((code 0))
+      (declare (type fixnum code))
+      (loop for bits from 1 to max-bits
+            do (setf code (ash (+ code (aref bl-count (1- bits))) 1)
+                     (aref next-code bits) code)))
+    (dotimes (sym num-symbols)
+      (let ((len (aref lengths sym)))
+        (declare (type fixnum len))
+        (when (plusp len)
+          (setf (aref codes sym) (%reverse-bits (aref next-code len) len))
+          (incf (aref next-code len)))))
+    codes))
+
+(defun %rle-encode-code-lengths (lit-lens hlit dist-lens hdist)
+  "Run-length encodes LIT-LENS[0..HLIT) followed by DIST-LENS[0..HDIST) using
+RFC 1951 code-length symbols 0..18. Returns (VALUES rle-syms rle-extra count cl-freqs)."
+  (let* ((total (+ hlit hdist))
+         (all-lens (make-array total :element-type 'fixnum))
+         (rle-syms (make-array total :element-type 'fixnum :initial-element 0))
+         (rle-extra (make-array total :element-type 'fixnum :initial-element 0))
+         (cl-freqs (make-array 19 :element-type 'fixnum :initial-element 0))
+         (rcount 0)
+         (i 0))
+    (declare (type fixnum total rcount i))
+    (dotimes (k hlit) (setf (aref all-lens k) (aref lit-lens k)))
+    (dotimes (k hdist) (setf (aref all-lens (+ hlit k)) (aref dist-lens k)))
+    (flet ((emit (sym extra)
+             (declare (type fixnum sym extra))
+             (setf (aref rle-syms rcount) sym
+                   (aref rle-extra rcount) extra)
+             (incf (aref cl-freqs sym))
+             (incf rcount)))
+      (loop while (< i total)
+            do (let ((val (aref all-lens i))
+                     (run 1))
+                 (declare (type fixnum val run))
+                 (loop while (and (< (+ i run) total)
+                                  (= (aref all-lens (+ i run)) val))
+                       do (incf run))
+                 (incf i run)
+                 (if (zerop val)
+                     (progn
+                       (loop while (>= run 11)
+                             do (let ((chunk (min run 138)))
+                                  (emit 18 (- chunk 11))
+                                  (decf run chunk)))
+                       (when (>= run 3)
+                         (let ((chunk (min run 10)))
+                           (emit 17 (- chunk 3))
+                           (decf run chunk)))
+                       (loop repeat run do (emit 0 0)))
+                     (progn
+                       (emit val 0)
+                       (decf run)
+                       (loop while (>= run 3)
+                             do (let ((chunk (min run 6)))
+                                  (emit 16 (- chunk 3))
+                                  (decf run chunk)))
+                       (loop repeat run do (emit val 0)))))))
+    (values rle-syms rle-extra rcount cl-freqs)))
+
+(defun %emit-huffman-tokens (bw tok-litlen tok-dist tok-count
+                             lit-codes lit-lens dist-codes dist-lens)
+  "Emits TOK-COUNT LZ77 tokens from TOK-LITLEN and TOK-DIST plus End-Of-Block
+(256) to BW using LIT-CODES, LIT-LENS, DIST-CODES, and DIST-LENS."
+  (declare (type bit-writer bw)
+           (type (simple-array (unsigned-byte 16) (*)) tok-litlen tok-dist)
+           (type fixnum tok-count)
+           (type (simple-array fixnum (*)) lit-codes lit-lens dist-codes dist-lens))
   (let ((len-base *deflate-length-base*)
-        (len-extra *deflate-length-extra*))
-    (declare (type (simple-array fixnum (29)) len-base len-extra))
-    (let ((idx 28))
-      (declare (type fixnum idx))
-      (unless (= match-len 258)
-        (loop for i of-type fixnum from 0 below 28
-              when (< match-len (aref len-base (1+ i)))
-                do (setf idx i)
-                   (return)))
-      (let ((sym (+ 257 idx)))
-        (%bw-write-bits bw (aref lit-codes sym) (aref lit-lens sym))
-        (let ((eb (aref len-extra idx)))
-          (when (plusp eb)
-            (%bw-write-bits bw (- match-len (aref len-base idx)) eb)))))))
+        (len-extra *deflate-length-extra*)
+        (len-to-idx *deflate-len-to-idx*)
+        (dist-base *deflate-dist-base*)
+        (dist-extra *deflate-dist-extra*))
+    (declare (type (simple-array fixnum (29)) len-base len-extra)
+             (type (simple-array fixnum (259)) len-to-idx)
+             (type (simple-array fixnum (30)) dist-base dist-extra))
+    (dotimes (i tok-count)
+      (let ((d (aref tok-dist i))
+            (ll (aref tok-litlen i)))
+        (declare (type fixnum d ll))
+        (if (zerop d)
+            (%bw-write-bits bw (aref lit-codes ll) (aref lit-lens ll))
+            (let* ((lidx (aref len-to-idx ll))
+                   (lsym (+ 257 lidx))
+                   (leb (aref len-extra lidx))
+                   (didx (%deflate-dist-index d))
+                   (deb (aref dist-extra didx)))
+              (declare (type fixnum lidx lsym leb didx deb))
+              (%bw-write-bits bw (aref lit-codes lsym) (aref lit-lens lsym))
+              (when (plusp leb)
+                (%bw-write-bits bw (- ll (aref len-base lidx)) leb))
+              (%bw-write-bits bw (aref dist-codes didx) (aref dist-lens didx))
+              (when (plusp deb)
+                (%bw-write-bits bw (- d (aref dist-base didx)) deb))))))
+    ;; End-of-block symbol (256)
+    (%bw-write-bits bw (aref lit-codes 256) (aref lit-lens 256))))
 
-(defun %encode-dist-symbol (bw dist dist-codes)
-  (declare (type bit-writer bw) (type fixnum dist)
-           (type (simple-array fixnum (30)) dist-codes))
-  (let ((dist-base *deflate-dist-base*)
-        (dist-extra *deflate-dist-extra*)
-        (idx 29))
-    (declare (type (simple-array fixnum (30)) dist-base dist-extra)
-             (type fixnum idx))
-    (loop for i of-type fixnum from 0 below 29
-          when (< dist (aref dist-base (1+ i)))
-            do (setf idx i)
+(defun %deflate-flush-block (bw vec block-start block-end
+                             tok-litlen tok-dist tok-count
+                             lit-freqs dist-freqs extra-bits final-p)
+  "Selects the smallest RFC 1951 block representation (Stored BTYPE=0 from
+VEC[BLOCK-START..BLOCK-END), Fixed Huffman BTYPE=1, or Dynamic Huffman BTYPE=2)
+for the TOK-COUNT buffered tokens in TOK-LITLEN and TOK-DIST (with frequency
+histograms LIT-FREQS, DIST-FREQS and EXTRA-BITS total extra bits), and writes
+it to BW with BFINAL set according to FINAL-P."
+  (declare (type bit-writer bw)
+           (type octet-vector vec)
+           (type fixnum block-start block-end tok-count extra-bits)
+           (type (simple-array (unsigned-byte 16) (*)) tok-litlen tok-dist)
+           (type (simple-array fixnum (286)) lit-freqs)
+           (type (simple-array fixnum (30)) dist-freqs))
+  ;; Include End-Of-Block symbol (256)
+  (setf (aref lit-freqs 256) 1)
+  (let* ((fixed-lit-codes (car *fixed-lit-codes*))
+         (fixed-lit-lens (cdr *fixed-lit-codes*))
+         (raw-bytes (- block-end block-start))
+         (pad (mod (- 8 (mod (+ (bit-writer-bit-count bw) 3) 8)) 8))
+         (stored-bits (+ 3 pad 32 (* 8 raw-bytes)))
+         (fixed-bits (+ 3 extra-bits))
+         (lit-lens (%compute-huffman-lengths lit-freqs 286 15))
+         (dist-lens (%compute-huffman-lengths dist-freqs 30 15))
+         (hlit 257)
+         (hdist 1))
+    (declare (type fixnum raw-bytes pad stored-bits fixed-bits hlit hdist))
+    (dotimes (s 286)
+      (let ((f (aref lit-freqs s)))
+        (declare (type fixnum f))
+        (when (plusp f)
+          (incf fixed-bits (* f (aref fixed-lit-lens s))))))
+    (dotimes (d 30)
+      (let ((f (aref dist-freqs d)))
+        (declare (type fixnum f))
+        (when (plusp f)
+          (incf fixed-bits (* f 5)))))
+    (loop for s from 285 downto 257
+          when (plusp (aref lit-lens s))
+            do (setf hlit (1+ s))
                (return))
-    (%bw-write-bits bw (aref dist-codes idx) 5)
-    (let ((eb (aref dist-extra idx)))
-      (when (plusp eb)
-        (%bw-write-bits bw (- dist (aref dist-base idx)) eb)))))
+    (loop for d from 29 downto 1
+          when (plusp (aref dist-lens d))
+            do (setf hdist (1+ d))
+               (return))
+    (multiple-value-bind (rle-syms rle-extra rle-count cl-freqs)
+        (%rle-encode-code-lengths lit-lens hlit dist-lens hdist)
+      (let* ((cl-lens (%compute-huffman-lengths cl-freqs 19 7 :must-be-complete-p t))
+             (hclen 4)
+             (dynamic-bits 0))
+        (declare (type fixnum hclen dynamic-bits))
+        (loop for idx from 18 downto 4
+              when (plusp (aref cl-lens (aref *deflate-cl-order* idx)))
+                do (setf hclen (1+ idx))
+                   (return))
+        ;; Dynamic block exact bit cost:
+        ;; 3 (BFINAL+BTYPE) + 5 (HLIT) + 5 (HDIST) + 4 (HCLEN) + 3*HCLEN
+        (setf dynamic-bits (+ 17 (* 3 hclen) extra-bits))
+        (dotimes (s 19)
+          (let ((f (aref cl-freqs s)))
+            (declare (type fixnum f))
+            (when (plusp f)
+              (incf dynamic-bits (* f (aref cl-lens s))))))
+        (incf dynamic-bits (+ (* 2 (aref cl-freqs 16))
+                              (* 3 (aref cl-freqs 17))
+                              (* 7 (aref cl-freqs 18))))
+        (dotimes (s hlit)
+          (let ((f (aref lit-freqs s)))
+            (declare (type fixnum f))
+            (when (plusp f)
+              (incf dynamic-bits (* f (aref lit-lens s))))))
+        (dotimes (d hdist)
+          (let ((f (aref dist-freqs d)))
+            (declare (type fixnum f))
+            (when (plusp f)
+              (incf dynamic-bits (* f (aref dist-lens d))))))
+        (cond
+          ((and (<= stored-bits fixed-bits) (<= stored-bits dynamic-bits))
+           (%bw-write-stored-block bw vec block-start block-end final-p))
+          ((<= fixed-bits dynamic-bits)
+           (%bw-write-bits bw (if final-p 1 0) 1)
+           (%bw-write-bits bw 1 2)
+           (%emit-huffman-tokens bw tok-litlen tok-dist tok-count
+                                 fixed-lit-codes fixed-lit-lens
+                                 *fixed-dist-codes* *fixed-dist-lens*))
+          (t
+           (let ((cl-codes (%build-canonical-codes cl-lens 19 7))
+                 (lit-codes (%build-canonical-codes lit-lens 286 15))
+                 (dist-codes (%build-canonical-codes dist-lens 30 15)))
+             (%bw-write-bits bw (if final-p 1 0) 1)
+             (%bw-write-bits bw 2 2)
+             (%bw-write-bits bw (- hlit 257) 5)
+             (%bw-write-bits bw (- hdist 1) 5)
+             (%bw-write-bits bw (- hclen 4) 4)
+             (dotimes (i hclen)
+               (%bw-write-bits bw (aref cl-lens (aref *deflate-cl-order* i)) 3))
+             (dotimes (i rle-count)
+               (let ((sym (aref rle-syms i)))
+                 (declare (type fixnum sym))
+                 (%bw-write-bits bw (aref cl-codes sym) (aref cl-lens sym))
+                 (cond
+                   ((= sym 16) (%bw-write-bits bw (aref rle-extra i) 2))
+                   ((= sym 17) (%bw-write-bits bw (aref rle-extra i) 3))
+                   ((= sym 18) (%bw-write-bits bw (aref rle-extra i) 7)))))
+             (%emit-huffman-tokens bw tok-litlen tok-dist tok-count
+                                   lit-codes lit-lens dist-codes dist-lens))))))))
 
-(defun %deflate-emit-stored (vec start end)
-  "Encodes VEC[START..END) as uncompressed RFC 1951 stored blocks."
-  (declare (type octet-vector vec) (type fixnum start end))
-  (let* ((total (- end start))
-         (num-blocks (max 1 (ceiling total 65535)))
-         (out (make-octet-vector (+ total (* 5 num-blocks))))
-         (opos 0)
-         (pos start))
-    (declare (type octet-vector out) (type fixnum total num-blocks opos pos))
-    (if (zerop total)
-        (setf (aref out 0) 1
-              (aref out 1) 0
-              (aref out 2) 0
-              (aref out 3) #xFF
-              (aref out 4) #xFF)
-        (loop while (< pos end)
-              do (let* ((chunk (min 65535 (- end pos)))
-                        (final-p (= (+ pos chunk) end))
-                        (nlen (logand #xFFFF (lognot chunk))))
-                   (setf (aref out opos) (if final-p 1 0)
-                         (aref out (+ opos 1)) (logand chunk #xFF)
-                         (aref out (+ opos 2)) (logand (ash chunk -8) #xFF)
-                         (aref out (+ opos 3)) (logand nlen #xFF)
-                         (aref out (+ opos 4)) (logand (ash nlen -8) #xFF))
-                   (incf opos 5)
-                   (replace out vec :start1 opos :end1 (+ opos chunk)
-                                    :start2 pos :end2 (+ pos chunk))
-                   (incf opos chunk)
-                   (incf pos chunk))))
-    out))
+(defconstant +deflate-block-max-tokens+ 32768
+  "Maximum LZ77 tokens buffered before flushing a DEFLATE block.")
+(defconstant +deflate-block-max-raw-bytes+ 65270
+  "Maximum raw input bytes per DEFLATE block so stored fallback fits in 65535 bytes.")
 
 (defun deflate-compress (octets &key (start 0) (end (length octets)))
-  "Compresses OCTETS[START..END) into an RFC 1951 DEFLATE stream using LZ77 +
-fixed Huffman coding, falling back to stored blocks if incompressible."
+  "Compresses OCTETS[START..END) into an RFC 1951 DEFLATE stream using LZ77 and
+per-block optimal selection among dynamic Huffman (BTYPE=2), fixed Huffman
+(BTYPE=1), and stored blocks (BTYPE=0)."
   (let* ((vec (ensure-octet-vector octets))
          (total (- end start)))
     (declare (type octet-vector vec) (type fixnum start end total))
@@ -532,28 +827,43 @@ fixed Huffman coding, falling back to stored blocks if incompressible."
       (return-from deflate-compress
         (make-array 2 :element-type 'octet :initial-contents '(#x03 #x00))))
     (let* ((bw (%make-bit-writer :out (make-growable-octet-vector (max 32 (ash total -1)))))
-           (lit-codes (car *fixed-lit-codes*))
-           (lit-lens (cdr *fixed-lit-codes*))
-           (dist-codes *fixed-dist-codes*)
            ;; 12-bit hash table (4096 buckets) with bounded chain probing.
            (head (make-array 4096 :element-type 'fixnum :initial-element -1))
            (prev (make-array (min total 32768) :element-type 'fixnum :initial-element -1))
+           (tok-cap (min total +deflate-block-max-tokens+))
+           (tok-litlen (make-array tok-cap :element-type '(unsigned-byte 16) :initial-element 0))
+           (tok-dist (make-array tok-cap :element-type '(unsigned-byte 16) :initial-element 0))
+           (lit-freqs (make-array 286 :element-type 'fixnum :initial-element 0))
+           (dist-freqs (make-array 30 :element-type 'fixnum :initial-element 0))
+           (len-to-idx *deflate-len-to-idx*)
+           (len-extra *deflate-length-extra*)
+           (dist-extra *deflate-dist-extra*)
+           (tok-count 0)
+           (extra-bits 0)
+           (block-start start)
            (pos start)
            (limit (- end 2)))
-      (declare (type (simple-array fixnum (288)) lit-codes lit-lens)
-               (type (simple-array fixnum (30)) dist-codes)
-               (type (simple-array fixnum (4096)) head)
+      (declare (type (simple-array fixnum (4096)) head)
                (type (simple-array fixnum (*)) prev)
-               (type fixnum pos limit))
-      ;; BFINAL = 1, BTYPE = 01 (fixed Huffman)
-      (%bw-write-bits bw 1 1)
-      (%bw-write-bits bw 1 2)
+               (type (simple-array (unsigned-byte 16) (*)) tok-litlen tok-dist)
+               (type (simple-array fixnum (286)) lit-freqs)
+               (type (simple-array fixnum (30)) dist-freqs)
+               (type (simple-array fixnum (259)) len-to-idx)
+               (type (simple-array fixnum (29)) len-extra)
+               (type (simple-array fixnum (30)) dist-extra)
+               (type fixnum tok-cap tok-count extra-bits block-start pos limit))
       (flet ((hash3 (p)
                (declare (type fixnum p))
                (logand #xFFF
                        (logxor (ash (aref vec p) 4)
                                (ash (aref vec (+ p 1)) 2)
-                               (aref vec (+ p 2))))))
+                               (aref vec (+ p 2)))))
+             (reset-block ()
+               (setf tok-count 0
+                     extra-bits 0
+                     block-start pos)
+               (fill lit-freqs 0)
+               (fill dist-freqs 0)))
         (loop while (< pos end)
               do (let ((best-len 0)
                        (best-dist 0))
@@ -590,9 +900,16 @@ fixed Huffman coding, falling back to stored blocks if incompressible."
                                   (setf cand (aref prev (logand (- cand start) #x7FFF)))
                                   (incf steps)))))
                    (if (>= best-len 3)
-                       (progn
-                         (%encode-length-symbol bw best-len lit-codes lit-lens)
-                         (%encode-dist-symbol bw best-dist dist-codes)
+                       (let* ((lidx (aref len-to-idx best-len))
+                              (didx (%deflate-dist-index best-dist)))
+                         (declare (type fixnum lidx didx))
+                         (setf (aref tok-litlen tok-count) best-len
+                               (aref tok-dist tok-count) best-dist)
+                         (incf tok-count)
+                         (incf (aref lit-freqs (+ 257 lidx)))
+                         (incf (aref dist-freqs didx))
+                         (incf extra-bits (+ (aref len-extra lidx)
+                                             (aref dist-extra didx)))
                          ;; Insert intermediate positions into the hash table.
                          (let ((next-pos (+ pos best-len)))
                            (loop for p of-type fixnum from (1+ pos) below (min next-pos limit)
@@ -602,16 +919,23 @@ fixed Huffman coding, falling back to stored blocks if incompressible."
                                             (aref head h) p)))
                            (setf pos next-pos)))
                        (let ((b (aref vec pos)))
-                         (%bw-write-bits bw (aref lit-codes b) (aref lit-lens b))
-                         (incf pos))))))
-      ;; End-of-block symbol (256)
-      (%bw-write-bits bw (aref lit-codes 256) (aref lit-lens 256))
+                         (setf (aref tok-litlen tok-count) b
+                               (aref tok-dist tok-count) 0)
+                         (incf tok-count)
+                         (incf (aref lit-freqs b))
+                         (incf pos)))
+                   (when (and (< pos end)
+                              (or (>= tok-count tok-cap)
+                                  (>= (- pos block-start) +deflate-block-max-raw-bytes+)))
+                     (%deflate-flush-block bw vec block-start pos
+                                           tok-litlen tok-dist tok-count
+                                           lit-freqs dist-freqs extra-bits nil)
+                     (reset-block))))
+        (%deflate-flush-block bw vec block-start end
+                              tok-litlen tok-dist tok-count
+                              lit-freqs dist-freqs extra-bits t))
       (%bw-flush bw)
-      (let ((compressed (bit-writer-out bw))
-            (stored-size (+ total (* 5 (max 1 (ceiling total 65535))))))
-        (if (< (length compressed) stored-size)
-            (growable-to-octet-vector compressed)
-            (%deflate-emit-stored vec start end))))))
+      (growable-to-octet-vector (bit-writer-out bw)))))
 
 ;;; RFC 1952 Gzip Wrapper
 
