@@ -23,6 +23,14 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
   (`*default-compression*`), and per-call (`make-context :compression :gzip`)
   compression.
 
+- **Optional TLS 1.2+ / ALPN `h2` (`:grpc/pure-lisp-tls`)**: Core
+  `:grpc/pure-lisp` provides pluggable TLS hooks (`*ssl-transport-factory*`,
+  `*ssl-server-credentials-factory*`, `make-ssl-channel`, `with-ssl-channel`,
+  `grpc-ssl-server-credentials-create`, `server-credentials-authorize-call`)
+  with zero CFFI/OpenSSL dependencies. Loading optional ASDF system
+  `:grpc/pure-lisp-tls` installs an OpenSSL memory-BIO TLS 1.2+ backend with
+  ALPN `h2` negotiation, in-memory PEM loading, hostname/IP verification, and
+  mTLS client authentication.
 - **Pluggable Name Resolution & Client-Side Load Balancing**: Extensible
   resolver registry (`register-resolver`, `unregister-resolver`,
   `find-resolver`, `resolve-target`) with built-in `dns:///host:port`
@@ -40,7 +48,8 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
   (`ccl:make-socket`), plus an in-memory `pipe-transport` for unit testing.
   Custom transports (such as TLS) can be plugged in via `make-channel
   :transport-factory ... :scheme "https"` on clients and by specializing
-  `server-credentials-valid-p` / `server-credentials-handshake` on servers.
+  `server-credentials-valid-p` / `server-credentials-handshake` /
+  `server-credentials-authorize-call` on servers.
 - **gRPC Wire Protocol & API Parity with `#:grpc`** (see [Differences from `#:grpc`](#differences-from-grpc) for what is not covered):
   - Unary, server-streaming, client-streaming, and bidirectional-streaming RPCs.
   - Synchronous and non-blocking asynchronous calls (`:callback`, `grpc-async-call`, `async-call-wait`, `async-call-ready-p`).
@@ -53,7 +62,7 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
 
 The exported names, argument lists, conditions (`grpc-call-error`, `proto-call-error`, `grpc-server-abort`), metadata format and return values match package `grpc`, so code moves over by changing the package. What differs:
 
-- **TLS/SSL (`with-ssl-channel`) is not built in.** Plaintext `h2c` is built in while `with-ssl-channel` signals an error when run. A custom TLS transport can be supplied via `make-channel :transport-factory ... :scheme "https"` (and `server-credentials-valid-p` / `server-credentials-handshake` on servers).
+- **TLS/SSL (`with-ssl-channel`, `grpc-ssl-server-credentials-create`) is optional.** Core `:grpc/pure-lisp` has zero CFFI/OpenSSL dependencies; `with-ssl-channel` and `grpc-ssl-server-credentials-create` fail closed unless a TLS backend is installed via `:grpc/pure-lisp-tls` (OpenSSL + CFFI) or by binding `*ssl-transport-factory*` / `*ssl-server-credentials-factory*` (or passing `:transport-factory` to `make-channel` and specializing `server-credentials-valid-p` / `server-credentials-handshake` / `server-credentials-authorize-call` on servers).
 - **Targets.** `host:port`, `[ipv6]:port`, `dns:///host:port`,
   `ipv4:h1:p1,h2:p2`, `ipv6:[::1]:p1,[::1]:p2`, `unix:/path`, `unix:///path`,
   and custom schemes registered with `register-resolver` are supported. Host

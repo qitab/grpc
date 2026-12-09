@@ -11,9 +11,39 @@
 (defvar *server-thread-pool* nil
   "Current server worker thread pool used by DISPATCH-REQUESTS when non-nil.")
 
+(defvar *ssl-server-credentials-factory* nil
+  "Optional backend factory installed by :grpc/pure-lisp-tls (or user code)
+to construct TLS server credentials for GRPC-SSL-SERVER-CREDENTIALS-CREATE.")
+
 (defun grpc-insecure-server-credentials-create ()
   "Returns an insecure server credentials token (for API parity with package grpc)."
   :insecure)
+
+(defun grpc-ssl-server-credentials-create
+    (&key pem-root-certs
+          private-key
+          cert-chain
+          pem-key-cert-pairs
+          (client-certificate-request :grpc-ssl-dont-request-client-certificate)
+          authorizer
+          (reject-mode :permission-denied)
+          (factory *ssl-server-credentials-factory*))
+  "Creates TLS server credentials for RUN-GRPC-SERVER / RUN-GRPC-PROTO-SERVER
+using FACTORY (defaults to *SSL-SERVER-CREDENTIALS-FACTORY*). Supports either a
+single :PRIVATE-KEY + :CERT-CHAIN PEM pair or a list of (key . cert) pairs in
+:PEM-KEY-CERT-PAIRS, optional :PEM-ROOT-CERTS for mTLS client verification,
+:CLIENT-CERTIFICATE-REQUEST, optional :AUTHORIZER callback, and :REJECT-MODE."
+  (unless factory
+    (error "No TLS server backend is installed for cl-grpc; load ASDF system ~
+            :grpc/pure-lisp-tls or bind *ssl-server-credentials-factory*."))
+  (funcall factory
+           :pem-root-certs pem-root-certs
+           :private-key private-key
+           :cert-chain cert-chain
+           :pem-key-cert-pairs pem-key-cert-pairs
+           :client-certificate-request client-certificate-request
+           :authorizer authorizer
+           :reject-mode reject-mode))
 
 (defgeneric server-credentials-valid-p (credentials)
   (:documentation
@@ -32,6 +62,15 @@ custom transport security (e.g. TLS) on servers.")
   (:method (credentials transport &key timeout)
     (declare (ignore transport timeout))
     (error "Unsupported cl-grpc server credentials ~S." credentials)))
+
+(defgeneric server-credentials-authorize-call (credentials transport call)
+  (:documentation
+   "Authorizes incoming server CALL on TRANSPORT under CREDENTIALS before
+dispatching to a method handler. Returns T if authorized, or (VALUES NIL
+STATUS-MESSAGE) to reject CALL with :GRPC-STATUS-PERMISSION-DENIED.")
+  (:method (credentials transport call)
+    (declare (ignore credentials transport call))
+    t))
 
 ;;; Server Structure
 
@@ -397,6 +436,28 @@ END-STREAM-SENT-P only if queued; signals HTTP2-PROTOCOL-ERROR
            (%enqueue-server-error-headers conn stream '((":status" . "415")))
         (free-call-data call))
       (return-from %on-incoming-h2-stream))
+    (multiple-value-bind (authorized-p deny-reason)
+        (handler-case
+            (server-credentials-authorize-call
+             (grpc-server-server-creds server)
+             (http2-connection-transport conn)
+             call)
+          (error (condition)
+            (%report-handler-error condition call)
+            (values nil "Peer authorization failed")))
+      (unless authorized-p
+        ;; Queue Trailers-Only PERMISSION_DENIED asynchronously so the HTTP/2
+        ;; reader thread never acquires write-lock.
+        (let ((trailers (build-grpc-trailers
+                         :grpc-status-permission-denied
+                         :status-message (or deny-reason "Peer is not authorized")
+                         :trailers-only-p t)))
+          (unwind-protect
+               (when (%enqueue-server-error-headers conn stream trailers)
+                 (setf (call-initial-metadata-sent-p call) t
+                       (call-server-send-status-p call) t))
+            (free-call-data call)))
+        (return-from %on-incoming-h2-stream)))
     (handler-case
         (let ((md (decode-user-metadata headers)))
           (when (or md timeout-str)

@@ -91,9 +91,33 @@
    (:file "hpack-test")
    (:file "http2-test")
    (:file "resolver-test")
+   (:file "tls-hook-test")
    #+(or sbcl ccl) (:file "integration-test")
    (:protobuf-source-file "test")
    (:file "unit-test")
    #+(or sbcl ccl) (:file "cl-protobuf-integration-test"))
   :perform (test-op (o c)
                     (uiop:symbol-call '#:cl-grpc.test '#:run-all)))
+
+(defsystem :grpc/pure-lisp-tls
+  :author "Jonathan Godbout <jgodbout@google.com>"
+  :version (:read-file-form "version.sexp")
+  :description "Optional OpenSSL TLS 1.2+ (ALPN h2) backend for grpc/pure-lisp"
+  :license "MIT"
+  :depends-on (:grpc/pure-lisp :cffi :bordeaux-threads)
+  :serial t
+  :pathname "pure_lisp/"
+  :in-order-to ((test-op (test-op :grpc/pure-lisp-tls-tests)))
+  :components ((:file "tls")))
+
+(defsystem :grpc/pure-lisp-tls-tests
+  :author "Jonathan Godbout <jgodbout@google.com>"
+  :version (:read-file-form "version.sexp")
+  :description "End-to-end OpenSSL TLS + ALPN h2 tests for grpc/pure-lisp-tls"
+  :license "MIT"
+  :depends-on (:grpc/pure-lisp-tls :clunit2 :bordeaux-threads :uiop)
+  :serial t
+  :pathname "pure_lisp/tests/"
+  :components ((:file "tls-test"))
+  :perform (test-op (o c)
+                    (uiop:symbol-call '#:cl-grpc.test.tls '#:run)))

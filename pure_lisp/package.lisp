@@ -20,10 +20,12 @@
    #:channel
    #:channel-p
    #:make-channel
+   #:make-ssl-channel
    #:close-channel
    #:channel-connectivity-state
    #:with-insecure-channel
    #:with-ssl-channel
+   #:*ssl-transport-factory*
    #:transport
    #:tcp-transport
    #:make-tcp-transport
@@ -114,8 +116,11 @@
    #:abort-status-message
    #:abort-server-stream
    #:grpc-insecure-server-credentials-create
+   #:grpc-ssl-server-credentials-create
+   #:*ssl-server-credentials-factory*
    #:server-credentials-valid-p
    #:server-credentials-handshake
+   #:server-credentials-authorize-call
    #:method-details
    #:make-method-details
    #:method-details-p

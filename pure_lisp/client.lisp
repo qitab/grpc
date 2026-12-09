@@ -230,14 +230,140 @@ to BOUND-CHANNEL, runs BODY, and closes the channel on exit."
      (unwind-protect (progn ,@body)
        (close-channel ,bound-channel))))
 
-(defmacro with-ssl-channel ((bound-channel (address (&rest ssl-options))) &body body)
-  "Accepted for source compatibility with package grpc, but cl-grpc has
-no built-in TLS: the expansion signals an error at run time. Use MAKE-CHANNEL
-with a TLS :TRANSPORT-FACTORY and :SCHEME \"https\" instead."
-  (declare (ignore bound-channel ssl-options body))
-  `(error "cl-grpc has no built-in TLS support (channel to ~A); pass a TLS ~
-           :transport-factory to cl-grpc:make-channel instead."
-          ,address))
+(defvar *ssl-transport-factory* nil
+  "Optional backend factory installed by :grpc/pure-lisp-tls (or user code)
+to open TLS HTTP/2 (ALPN h2) transports for MAKE-SSL-CHANNEL and
+WITH-SSL-CHANNEL. Called as (FUNCALL factory target &key pem-root-certs
+private-key cert-chain server-name verify-peer-callback
+verify-peer-callback-userdata verify-peer-destruct).")
+
+(defun %strip-authority-port (authority)
+  "Extracts the host portion from an HTTP/2 AUTHORITY string (e.g.
+\"example.com:443\", \"[::1]:443\", or \"example.com\")."
+  (cond
+    ((not (and (stringp authority) (plusp (length authority))))
+     nil)
+    ((char= (char authority 0) #\[)
+     (let ((close-bracket (position #\] authority)))
+       (if (and close-bracket (> close-bracket 1))
+           (subseq authority 1 close-bracket)
+           authority)))
+    (t
+     (let ((first-colon (position #\: authority))
+           (last-colon (position #\: authority :from-end t)))
+       (if (and first-colon (= first-colon last-colon))
+           (let ((host (subseq authority 0 first-colon)))
+             (when (plusp (length host)) host))
+           authority)))))
+
+(defun %default-ssl-server-name (address server-name authority)
+  "Computes the default TLS SNI / peer-verification hostname for ADDRESS before
+DNS resolution turns hostnames into IP literals. Explicit SERVER-NAME wins,
+followed by AUTHORITY (host portion), followed by the unresolved host from
+schemeless or dns:/// targets. Returns NIL for ipv4:, ipv6:, unix:, or custom
+resolver schemes so the TLS backend verifies the resolved endpoint or requires
+an explicit :SERVER-NAME."
+  (cond
+    ((and (stringp server-name) (plusp (length server-name)))
+     server-name)
+    ((and (stringp authority) (plusp (length authority)))
+     (%strip-authority-port authority))
+    (t
+     (handler-case
+         (multiple-value-bind (scheme body) (parse-target-uri address)
+           (when (or (null scheme) (equal scheme "dns"))
+             (multiple-value-bind (host port ipv6-p)
+                 (parse-host-port (%strip-uri-authority body))
+               (declare (ignore port ipv6-p))
+               (when (and (stringp host) (plusp (length host)))
+                 host))))
+       (error () nil)))))
+
+(defun make-ssl-channel (address &key pem-root-certs
+                                      private-key
+                                      cert-chain
+                                      server-name
+                                      verify-peer-callback
+                                      verify-peer-callback-userdata
+                                      verify-peer-destruct
+                                      authority
+                                      (compression *default-compression*)
+                                      keepalive-time
+                                      (keepalive-timeout 20)
+                                      keepalive-permit-without-calls
+                                      idle-timeout
+                                      (write-timeout *write-timeout*)
+                                      (load-balancing-policy :pick-first)
+                                      (initial-backoff *subchannel-initial-backoff*)
+                                      (max-backoff *subchannel-max-backoff*)
+                                      (backoff-multiplier *subchannel-backoff-multiplier*)
+                                      (backoff-jitter *subchannel-backoff-jitter*)
+                                      (ssl-transport-factory *ssl-transport-factory*))
+  "Creates a TLS-secured HTTP/2 (h2) gRPC channel to ADDRESS using
+SSL-TRANSPORT-FACTORY (defaults to *SSL-TRANSPORT-FACTORY*). Preserves the
+unresolved hostname from ADDRESS (or AUTHORITY / SERVER-NAME) as :SERVER-NAME
+before DNS resolution so TLS SNI and DNS SAN verification match the original
+target host even when the resolver hands back IP endpoints. Signals an error
+if no TLS backend is installed (load ASDF system :grpc/pure-lisp-tls, bind
+*SSL-TRANSPORT-FACTORY*, or pass a custom :TRANSPORT-FACTORY to MAKE-CHANNEL)."
+  (unless ssl-transport-factory
+    (error "No TLS backend is installed for cl-grpc (channel to ~A); load ASDF ~
+            system :grpc/pure-lisp-tls, bind *ssl-transport-factory*, or pass a ~
+            TLS :transport-factory to cl-grpc:make-channel."
+           address))
+  (let ((factory ssl-transport-factory)
+        (effective-server-name (%default-ssl-server-name address server-name authority)))
+    (make-channel
+     address
+     :scheme "https"
+     :authority authority
+     :compression compression
+     :keepalive-time keepalive-time
+     :keepalive-timeout keepalive-timeout
+     :keepalive-permit-without-calls keepalive-permit-without-calls
+     :idle-timeout idle-timeout
+     :write-timeout write-timeout
+     :load-balancing-policy load-balancing-policy
+     :initial-backoff initial-backoff
+     :max-backoff max-backoff
+     :backoff-multiplier backoff-multiplier
+     :backoff-jitter backoff-jitter
+     :transport-factory
+     (lambda (target)
+       (funcall factory target
+                :pem-root-certs pem-root-certs
+                :private-key private-key
+                :cert-chain cert-chain
+                :server-name effective-server-name
+                :verify-peer-callback verify-peer-callback
+                :verify-peer-callback-userdata verify-peer-callback-userdata
+                :verify-peer-destruct verify-peer-destruct)))))
+
+(defmacro with-ssl-channel
+    ((bound-channel (address (&key
+                              (pem-root-certs nil)
+                              (private-key nil)
+                              (cert-chain nil)
+                              (server-name nil)
+                              (verify-peer-callback nil)
+                              (verify-peer-callback-userdata nil)
+                              (verify-peer-destruct nil))))
+     &body body)
+  "Creates a TLS-secured HTTP/2 (h2) gRPC channel to ADDRESS using
+*SSL-TRANSPORT-FACTORY*, binds it to BOUND-CHANNEL, runs BODY, and closes the
+channel on exit. Source-compatible with package grpc's WITH-SSL-CHANNEL."
+  `(let ((,bound-channel
+           (make-ssl-channel
+            ,address
+            :pem-root-certs ,pem-root-certs
+            :private-key ,private-key
+            :cert-chain ,cert-chain
+            :server-name ,server-name
+            :verify-peer-callback ,verify-peer-callback
+            :verify-peer-callback-userdata ,verify-peer-callback-userdata
+            :verify-peer-destruct ,verify-peer-destruct)))
+     (unwind-protect (progn ,@body)
+       (close-channel ,bound-channel))))
 
 ;;; Call Structure (shared by client and server)
 
