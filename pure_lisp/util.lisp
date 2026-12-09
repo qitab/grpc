@@ -557,7 +557,10 @@ handlers and asynchronous client calls."
                :accessor call-error)
    (status-message :initarg :status-message
                    :initform nil
-                   :accessor call-error-status-message))
+                   :accessor call-error-status-message)
+   (status-details :initarg :status-details
+                   :initform nil
+                   :accessor call-error-status-details))
   (:report (lambda (condition stream)
              (if (and (call-error-status-message condition)
                       (plusp (length (call-error-status-message condition))))
@@ -580,17 +583,23 @@ handlers and asynchronous client calls."
                 :accessor abort-status-code)
    (status-message :initarg :status-message
                    :initform ""
-                   :accessor abort-status-message))
+                   :accessor abort-status-message)
+   (status-details :initarg :status-details
+                   :initform nil
+                   :accessor abort-status-details))
   (:report (lambda (condition stream)
              (format stream "gRPC Server Abort: ~A (~A)"
                      (abort-status-message condition)
                      (abort-status-code condition)))))
 
-(defun abort-server-stream (status-code &optional (status-message ""))
-  "Aborts a server call with STATUS-CODE and STATUS-MESSAGE."
+(defun abort-server-stream (status-code &optional (status-message "") status-details)
+  "Aborts a server call with STATUS-CODE, STATUS-MESSAGE, and optional
+STATUS-DETAILS (a STATUS-DETAILS struct, a list of (type-url . value-bytes)
+detail entries, or raw google.rpc.Status protobuf bytes)."
   (error 'grpc-server-abort
          :status-code status-code
-         :status-message (or status-message "")))
+         :status-message (or status-message "")
+         :status-details status-details))
 
 (define-condition http2-error (error)
   ((error-code :initarg :error-code
@@ -617,7 +626,9 @@ handlers and asynchronous client calls."
   (deadline -1.0d0 :type number)
   (metadata nil :type list)
   (compression nil :type (or null keyword))
-  (propagate t :type boolean))
+  (propagate t :type boolean)
+  (call-credentials nil)
+  (retry-policy :inherit))
 
 (defstruct method-details
   (name "" :type string)

@@ -178,7 +178,9 @@ cl-protobufs method-descriptor METHOD."
          (context (make-context :metadata metadata
                                 :deadline (or timeout -1)
                                 :compression compression))
-         (base-call (start-grpc-call channel qualified-method-name context))
+         (base-call (start-grpc-call channel qualified-method-name context
+                                     :client-streaming-p (proto:proto-input-streaming-p method)
+                                     :server-streaming-p (proto:proto-output-streaming-p method)))
          (pcall (make-client-proto-call
                  :lock (call-lock base-call)
                  :channel (call-channel base-call)
@@ -251,12 +253,18 @@ cl-protobufs method-descriptor METHOD."
                               (num-acceptors 1)
                               (thread-pool :default)
                               (dispatch-requests #'dispatch-requests)
+                              (interceptors nil)
+                              (extra-methods nil)
                               keepalive-time
                               (keepalive-timeout 20)
                               (keepalive-permit-without-calls t)
                               idle-timeout
                               (write-timeout *write-timeout*))
-  "Starts a pure-Lisp gRPC server for cl-protobufs service SERVICE-NAME on ADDRESS."
+  "Starts a pure-Lisp gRPC server for cl-protobufs service SERVICE-NAME on ADDRESS.
+INTERCEPTORS is an optional list of SERVER-INTERCEPTOR structs or unary
+interceptor functions. EXTRA-METHODS is an optional list of additional
+METHOD-DETAILS (for example from HEALTH-SERVICE-METHODS or
+REFLECTION-SERVICE-METHODS)."
   (let* ((service (proto:find-service-descriptor service-name))
          (method-details-list nil))
     (dolist (method (proto:proto-methods service))
@@ -279,6 +287,7 @@ cl-protobufs method-descriptor METHOD."
                   :output-type (proto:proto-output-type m)
                   :is-server-call t
                   :context (call-context call)
+                  :trailing-metadata (call-trailing-metadata call)
                   :initial-metadata-sent-p (call-initial-metadata-sent-p call)))
                (finish-wrapped-call (call pcall)
                  (let ((stream nil)
@@ -339,7 +348,9 @@ cl-protobufs method-descriptor METHOD."
             :input-streaming-p istream-p
             :output-streaming-p ostream-p)
            method-details-list))))
-    (run-grpc-server address method-details-list
+    (run-grpc-server address (if extra-methods
+                                 (append method-details-list extra-methods)
+                                 method-details-list)
                      :server-creds server-creds
                      :compression compression
                      :cq cq
@@ -347,6 +358,7 @@ cl-protobufs method-descriptor METHOD."
                      :num-acceptors num-acceptors
                      :thread-pool thread-pool
                      :dispatch-requests dispatch-requests
+                     :interceptors interceptors
                      :keepalive-time keepalive-time
                      :keepalive-timeout keepalive-timeout
                      :keepalive-permit-without-calls keepalive-permit-without-calls

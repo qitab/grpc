@@ -97,9 +97,87 @@
    #:context-propagate
    #:*current-call*
    #:*propagate-context*
+   #:context-call-credentials
+   #:context-retry-policy
+   #:context-with-metadata
+   #:context-metadata-value
+   #:context-metadata-values
    #:call-context
    #:status-code-to-integer
    #:integer-to-status-code
+
+   ;; Rich Error Details (google.rpc.Status / grpc-status-details-bin)
+   #:status-details
+   #:make-status-details
+   #:status-details-p
+   #:status-details-code
+   #:status-details-message
+   #:status-details-details
+   #:encode-status-details
+   #:decode-status-details
+
+   ;; Interceptors, Per-RPC Call Credentials & Retry Policy
+   #:client-call-info
+   #:make-client-call-info
+   #:client-call-info-p
+   #:client-call-info-channel
+   #:client-call-info-method
+   #:client-call-info-client-streaming-p
+   #:client-call-info-server-streaming-p
+   #:client-interceptor
+   #:make-client-interceptor
+   #:client-interceptor-p
+   #:client-interceptor-unary
+   #:client-interceptor-stream
+   #:server-call-info
+   #:make-server-call-info
+   #:server-call-info-p
+   #:server-call-info-method
+   #:server-call-info-client-streaming-p
+   #:server-call-info-server-streaming-p
+   #:server-interceptor
+   #:make-server-interceptor
+   #:server-interceptor-p
+   #:server-interceptor-unary
+   #:server-interceptor-stream
+   #:make-bearer-token-credentials
+   #:compose-call-credentials
+   #:retry-policy
+   #:retry-policy-p
+   #:make-retry-policy
+   #:retry-policy-max-attempts
+   #:retry-policy-initial-backoff
+   #:retry-policy-max-backoff
+   #:retry-policy-backoff-multiplier
+   #:retry-policy-retryable-status-codes
+
+   ;; Standard gRPC Health Checking (grpc.health.v1.Health)
+   #:health-service
+   #:health-service-p
+   #:make-health-service
+   #:health-set-status
+   #:health-get-status
+   #:health-clear-status
+   #:health-shutdown
+   #:health-service-methods
+   #:encode-health-check-request
+   #:decode-health-check-request
+   #:encode-health-check-response
+   #:decode-health-check-response
+   #:decode-health-list-response
+   #:health-check
+
+   ;; Standard gRPC Server Reflection (grpc.reflection.v1.ServerReflection)
+   #:reflection-service
+   #:reflection-service-p
+   #:make-reflection-service
+   #:reflection-register-service
+   #:reflection-service-methods
+   #:encode-reflection-request
+   #:decode-reflection-response
+   #:reflection-list-services
+   #:reflection-file-containing-symbol
+   #:reflection-file-by-filename
 
    ;; Server & Method Details
    #:grpc-server
@@ -114,6 +192,7 @@
    #:grpc-server-abort
    #:abort-status-code
    #:abort-status-message
+   #:abort-status-details
    #:abort-server-stream
    #:grpc-insecure-server-credentials-create
    #:grpc-ssl-server-credentials-create
@@ -154,6 +233,7 @@
    #:proto-call-error
    #:call-error
    #:call-error-status-message
+   #:call-error-status-details
    #:http2-error
    #:http2-protocol-error
    #:http2-stream-error

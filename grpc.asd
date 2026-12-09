@@ -65,6 +65,7 @@
   :in-order-to ((test-op (test-op :grpc/pure-lisp-tests)))
   :components ((:file "package")
                (:file "util")
+               (:file "status-details")
                (:file "gzip")
                (:file "thread-pool")
                (:file "hpack")
@@ -72,9 +73,12 @@
                (:file "framing")
                (:file "http2")
                (:file "resolver")
+               (:file "interceptors")
                (:file "client")
                (:file "server")
-               (:file "protobuf-integration")))
+               (:file "protobuf-integration")
+               (:file "health")
+               (:file "reflection")))
 
 (defsystem :grpc/pure-lisp-tests
   :author "Jonathan Godbout <jgodbout@google.com>"
@@ -95,7 +99,8 @@
    #+(or sbcl ccl) (:file "integration-test")
    (:protobuf-source-file "test")
    (:file "unit-test")
-   #+(or sbcl ccl) (:file "cl-protobuf-integration-test"))
+   #+(or sbcl ccl) (:file "cl-protobuf-integration-test")
+   (:file "ecosystem-test"))
   :perform (test-op (o c)
                     (uiop:symbol-call '#:cl-grpc.test '#:run-all)))
 

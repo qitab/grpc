@@ -92,6 +92,7 @@ STATUS-MESSAGE) to reject CALL with :GRPC-STATUS-PERMISSION-DENIED.")
   (direct-done-p nil :type boolean)
   (direct-in-flight 0 :type fixnum)
   (direct-methods nil :type list)
+  (direct-interceptors nil :type list)
   (direct-pool nil)
   (direct-remaining nil :type (or null fixnum))
   (direct-done-cv (make-condvar :name "cl-grpc-server-direct-cv"))
@@ -108,6 +109,7 @@ STATUS-MESSAGE) to reject CALL with :GRPC-STATUS-PERMISSION-DENIED.")
   ;; the threads serving connections do not see the creator's dynamic bindings.
   (server-creds :insecure)
   (compression nil :type (or null keyword))
+  (interceptors nil :type list)
   (handshake-timeout nil :type (or null real))
   (max-concurrent-streams nil :type (or null integer))
   (max-concurrent-connections nil :type (or null integer))
@@ -189,40 +191,68 @@ STATUS-MESSAGE) to reject CALL with :GRPC-STATUS-PERMISSION-DENIED.")
               :test #'string=
               :key (lambda (m) (normalize-grpc-path (method-details-name m)))))))
 
-(defun call-method-action (method call)
+(defun call-method-action (method call &optional interceptors)
   "Invokes METHOD's action on CALL, reading and deserializing the single request
-message first for non-input-streaming methods."
-  (if (method-details-input-streaming-p method)
-      (funcall (method-details-action method) call)
-      (let* ((messages (or (receive-message call)
-                           (error 'grpc-server-abort
-                                  :status-code :grpc-status-internal
-                                  :status-message "Failed to receive request message.")))
-             (message (concatenate-byte-vectors messages))
-             (deserialized-message (funcall (method-details-deserializer method) message)))
-        (funcall (method-details-action method) deserialized-message call))))
+message first for non-input-streaming methods, and wrapping execution with
+INTERCEPTORS when non-nil."
+  (let ((input-streaming-p (method-details-input-streaming-p method))
+        (output-streaming-p (method-details-output-streaming-p method)))
+    (cond
+      ((null interceptors)
+       (if input-streaming-p
+           (funcall (method-details-action method) call)
+           (let* ((messages (or (receive-message call)
+                                (error 'grpc-server-abort
+                                       :status-code :grpc-status-internal
+                                       :status-message "Failed to receive request message.")))
+                  (message (concatenate-byte-vectors messages))
+                  (deserialized-message (funcall (method-details-deserializer method) message)))
+             (funcall (method-details-action method) deserialized-message call))))
+      ((and (not input-streaming-p) (not output-streaming-p))
+       (let* ((messages (or (receive-message call)
+                            (error 'grpc-server-abort
+                                   :status-code :grpc-status-internal
+                                   :status-message "Failed to receive request message.")))
+              (message (concatenate-byte-vectors messages))
+              (deserialized-message (funcall (method-details-deserializer method) message))
+              (info (make-server-call-info :method (call-method-name call)
+                                           :client-streaming-p nil
+                                           :server-streaming-p nil)))
+         (%invoke-server-unary-interceptors
+          interceptors info deserialized-message call
+          (method-details-action method))))
+      (t
+       (let ((info (make-server-call-info :method (call-method-name call)
+                                          :client-streaming-p (not (null input-streaming-p))
+                                          :server-streaming-p (not (null output-streaming-p)))))
+         (%invoke-server-stream-interceptors
+          interceptors info call
+          (lambda (c)
+            (call-method-action method c nil))))))))
 
 (defun %report-handler-error (condition call)
   (let ((hook *on-handler-error*))
     (when hook
       (ignore-errors (funcall hook condition (call-method-name call))))))
 
-(defun handle-server-call (call methods)
-  "Executes the method handler in METHODS matching CALL with *CURRENT-CALL*
-bound to CALL, sends response and status trailers, and removes the stream from
-the HTTP/2 connection."
+(defun handle-server-call (call methods &optional interceptors)
+  "Executes the method handler in METHODS matching CALL (wrapped by optional
+INTERCEPTORS) with *CURRENT-CALL* bound to CALL, sends response and status
+trailers, and removes the stream from the HTTP/2 connection."
   (let ((*current-call* call))
     (unwind-protect
          (handler-case
              (let ((method (%find-matching-method (call-method-name call) methods)))
                (if method
                    (let ((input-streaming-p (method-details-input-streaming-p method)))
-                     (flet ((finish (status-code &optional status-message)
-                              (server-send-status call status-code input-streaming-p
-                                                  status-message
-                                                  (call-trailing-metadata call))))
+                     (flet ((finish (status-code &optional status-message status-details)
+                              (let ((md (%merge-status-details-metadata
+                                         (call-trailing-metadata call)
+                                         status-code status-message status-details)))
+                                (server-send-status call status-code input-streaming-p
+                                                    status-message md))))
                        (handler-case
-                           (let ((response (call-method-action method call)))
+                           (let ((response (call-method-action method call interceptors)))
                              (cond
                                ((call-server-send-status-p call)
                                 nil)
@@ -254,12 +284,14 @@ the HTTP/2 connection."
                                 (finish :grpc-status-ok))))
                          (grpc-server-abort (condition)
                            (finish (abort-status-code condition)
-                                   (abort-status-message condition)))
+                                   (abort-status-message condition)
+                                   (abort-status-details condition)))
                          (grpc-call-error (condition)
                            ;; E.g. an oversized or compressed request, an expired
                            ;; deadline, or a client that cancelled.
                            (finish (call-error condition)
-                                   (call-error-status-message condition)))
+                                   (call-error-status-message condition)
+                                   (call-error-status-details condition)))
                          (error (condition)
                            ;; The condition text stays on the server: it can hold
                            ;; internal details that do not belong on the wire.
@@ -279,11 +311,11 @@ the HTTP/2 connection."
              (%report-handler-error condition call)))
       (free-call-data call))))
 
-(defun %submit-server-call (pool call methods)
+(defun %submit-server-call (pool call methods &optional interceptors)
   (unless (thread-pool-submit
            pool
            (lambda ()
-             (handle-server-call call methods)))
+             (handle-server-call call methods interceptors)))
     ;; THREAD-POOL was shut down under us.
     (server-send-status call :grpc-status-unavailable nil
                         "Server is shutting down")
@@ -298,66 +330,70 @@ the HTTP/2 connection."
       (car head))))
 
 (defun dispatch-requests (methods server &key (exit-count nil)
-                                              (thread-pool *server-thread-pool*))
+                                              (thread-pool *server-thread-pool*)
+                                              (interceptors nil))
   "Dequeues incoming calls from SERVER and dispatches them to METHODS.
 When EXIT-COUNT is non-nil, exits after dispatching EXIT-COUNT calls.
 When THREAD-POOL is a THREAD-POOL instance, executes each call on THREAD-POOL."
   (when (and exit-count (<= exit-count 0))
     (return-from dispatch-requests))
-  ;; Fast path: when using a thread pool and no other acceptor holds direct
-  ;; dispatch, let connection reader threads submit directly to THREAD-POOL.
-  (when thread-pool
-    (let ((claimed-p nil)
-          (waiting-p nil)
-          (queued nil))
-      (unwind-protect
-           (progn
-             (bordeaux-threads:with-lock-held ((grpc-server-lock server))
-               (unless (grpc-server-direct-claimed-p server)
-                 (setf claimed-p t
-                       (grpc-server-direct-claimed-p server) t)
-                 (let ((remaining exit-count))
-                   (loop while (and (or (null remaining) (plusp remaining))
-                                    (grpc-server-calls-head server))
-                         do (push (%server-dequeue-call-locked server) queued)
-                            (when remaining (decf remaining)))
-                   (when (or (null remaining) (plusp remaining))
-                     (setf waiting-p t
-                           (grpc-server-direct-active-p server) t
-                           (grpc-server-direct-done-p server) nil
-                           (grpc-server-direct-methods server) methods
-                           (grpc-server-direct-pool server) thread-pool
-                           (grpc-server-direct-remaining server) remaining)))))
-             (when claimed-p
-               (dolist (call (nreverse queued))
-                 (%submit-server-call thread-pool call methods))
-               (when waiting-p
-                 (bordeaux-threads:with-lock-held ((grpc-server-lock server))
-                   (loop while (and (grpc-server-running-p server)
-                                    (not (grpc-server-direct-done-p server)))
-                         do (condvar-wait
-                             (grpc-server-direct-done-cv server)
-                             (grpc-server-lock server)))))
-               (return-from dispatch-requests)))
-        (when claimed-p
-          (bordeaux-threads:with-lock-held ((grpc-server-lock server))
-            (setf (grpc-server-direct-active-p server) nil)
-            (loop while (plusp (grpc-server-direct-in-flight server))
-                  do (condvar-wait (grpc-server-direct-done-cv server)
-                                   (grpc-server-lock server)))
-            (setf (grpc-server-direct-claimed-p server) nil
-                  (grpc-server-direct-done-p server) nil
-                  (grpc-server-direct-methods server) nil
-                  (grpc-server-direct-pool server) nil
-                  (grpc-server-direct-remaining server) nil))))))
-  (loop for calls-received from 0
-        while (or (not exit-count)
-                  (< calls-received exit-count))
-        for call = (%server-dequeue-call server)
-        while call
-        do (if thread-pool
-               (%submit-server-call thread-pool call methods)
-               (handle-server-call call methods))))
+  (let ((effective-interceptors (or interceptors (grpc-server-interceptors server))))
+    ;; Fast path: when using a thread pool and no other acceptor holds direct
+    ;; dispatch, let connection reader threads submit directly to THREAD-POOL.
+    (when thread-pool
+      (let ((claimed-p nil)
+            (waiting-p nil)
+            (queued nil))
+        (unwind-protect
+             (progn
+               (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+                 (unless (grpc-server-direct-claimed-p server)
+                   (setf claimed-p t
+                         (grpc-server-direct-claimed-p server) t)
+                   (let ((remaining exit-count))
+                     (loop while (and (or (null remaining) (plusp remaining))
+                                      (grpc-server-calls-head server))
+                           do (push (%server-dequeue-call-locked server) queued)
+                              (when remaining (decf remaining)))
+                     (when (or (null remaining) (plusp remaining))
+                       (setf waiting-p t
+                             (grpc-server-direct-active-p server) t
+                             (grpc-server-direct-done-p server) nil
+                             (grpc-server-direct-methods server) methods
+                             (grpc-server-direct-interceptors server) effective-interceptors
+                             (grpc-server-direct-pool server) thread-pool
+                             (grpc-server-direct-remaining server) remaining)))))
+               (when claimed-p
+                 (dolist (call (nreverse queued))
+                   (%submit-server-call thread-pool call methods effective-interceptors))
+                 (when waiting-p
+                   (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+                     (loop while (and (grpc-server-running-p server)
+                                      (not (grpc-server-direct-done-p server)))
+                           do (condvar-wait
+                               (grpc-server-direct-done-cv server)
+                               (grpc-server-lock server)))))
+                 (return-from dispatch-requests)))
+          (when claimed-p
+            (bordeaux-threads:with-lock-held ((grpc-server-lock server))
+              (setf (grpc-server-direct-active-p server) nil)
+              (loop while (plusp (grpc-server-direct-in-flight server))
+                    do (condvar-wait (grpc-server-direct-done-cv server)
+                                     (grpc-server-lock server)))
+              (setf (grpc-server-direct-claimed-p server) nil
+                    (grpc-server-direct-done-p server) nil
+                    (grpc-server-direct-methods server) nil
+                    (grpc-server-direct-interceptors server) nil
+                    (grpc-server-direct-pool server) nil
+                    (grpc-server-direct-remaining server) nil))))))
+    (loop for calls-received from 0
+          while (or (not exit-count)
+                    (< calls-received exit-count))
+          for call = (%server-dequeue-call server)
+          while call
+          do (if thread-pool
+                 (%submit-server-call thread-pool call methods effective-interceptors)
+                 (handle-server-call call methods effective-interceptors)))))
 
 (defun resolve-server-thread-pool (thread-pool num-threads)
   "Resolves THREAD-POOL (:DEFAULT, a THREAD-POOL instance, or NIL) and
@@ -477,6 +513,7 @@ END-STREAM-SENT-P only if queued; signals HTTP2-PROTOCOL-ERROR
         (return-from %on-incoming-h2-stream)))
     (let ((direct-pool nil)
           (direct-methods nil)
+          (direct-interceptors nil)
           (accepted-p nil))
       (bordeaux-threads:with-lock-held ((grpc-server-lock server))
         (when (grpc-server-running-p server)
@@ -486,7 +523,8 @@ END-STREAM-SENT-P only if queued; signals HTTP2-PROTOCOL-ERROR
                   (or (null (grpc-server-direct-remaining server))
                       (plusp (grpc-server-direct-remaining server))))
              (setf direct-pool (grpc-server-direct-pool server)
-                   direct-methods (grpc-server-direct-methods server))
+                   direct-methods (grpc-server-direct-methods server)
+                   direct-interceptors (grpc-server-direct-interceptors server))
              (incf (grpc-server-direct-in-flight server))
              (when (grpc-server-direct-remaining server)
                (decf (grpc-server-direct-remaining server))
@@ -506,7 +544,7 @@ END-STREAM-SENT-P only if queued; signals HTTP2-PROTOCOL-ERROR
          (http2-remove-stream conn (http2-stream-id stream)))
         (direct-pool
          (unwind-protect
-              (%submit-server-call direct-pool call direct-methods)
+              (%submit-server-call direct-pool call direct-methods direct-interceptors)
            (bordeaux-threads:with-lock-held ((grpc-server-lock server))
              (decf (grpc-server-direct-in-flight server))
              (when (and (zerop (grpc-server-direct-in-flight server))
@@ -615,6 +653,7 @@ resulting connection with SERVER."
 
 (defun start-grpc-server-instance (address &key (server-creds :insecure)
                                            (compression *default-compression*)
+                                           (interceptors nil)
                                            keepalive-time
                                            (keepalive-timeout 20)
                                            (keepalive-permit-without-calls t)
@@ -630,6 +669,7 @@ returns a GRPC-SERVER."
                   :listener listener
                   :server-creds server-creds
                   :compression (normalize-compression compression)
+                  :interceptors interceptors
                   :handshake-timeout *handshake-timeout*
                   :max-concurrent-streams *max-concurrent-streams*
                   :max-concurrent-connections *max-concurrent-connections*
@@ -739,6 +779,7 @@ in-flight RPCs up to GRACE-PERIOD seconds before force-closing. Pass
                         (num-acceptors 1)
                         (thread-pool :default)
                         (dispatch-requests #'dispatch-requests)
+                        (interceptors nil)
                         keepalive-time
                         (keepalive-timeout 20)
                         (keepalive-permit-without-calls t)
@@ -749,7 +790,8 @@ Matches the package grpc RUN-GRPC-SERVER interface. Supports insecure
 (plaintext h2c) credentials by default plus any credentials specializing
 SERVER-CREDENTIALS-VALID-P and SERVER-CREDENTIALS-HANDSHAKE; unsupported
 SERVER-CREDS signal an error rather than silently serving without transport
-security."
+security. INTERCEPTORS is an optional list of SERVER-INTERCEPTOR structs or
+unary interceptor functions."
   (declare (ignore cq))
   (unless (server-credentials-valid-p server-creds)
     (error "Unsupported cl-grpc server credentials ~S."
@@ -761,6 +803,7 @@ security."
                       address
                       :server-creds server-creds
                       :compression comp
+                      :interceptors interceptors
                       :keepalive-time keepalive-time
                       :keepalive-timeout keepalive-timeout
                       :keepalive-permit-without-calls keepalive-permit-without-calls

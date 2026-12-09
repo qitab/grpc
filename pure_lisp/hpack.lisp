@@ -507,7 +507,11 @@ Returns (VALUES index exact-match-p), or (VALUES NIL NIL)."
   (not (or (string= name "grpc-timeout")
            (string= name "grpc-message")
            (string= name "authorization")
-           (string= name "cookie"))))
+           (string= name "proxy-authorization")
+           (string= name "cookie")
+           (string= name "set-cookie")
+           (string= name "x-api-key")
+           (string= name "x-goog-api-key"))))
 
 (defun hpack-encode-headers-into (ctx headers buf &key (huffman t) (use-dynamic-table t))
   "Encodes HEADERS into reusable growable octet vector BUF (resetting its

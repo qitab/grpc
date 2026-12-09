@@ -54,7 +54,12 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
   - Unary, server-streaming, client-streaming, and bidirectional-streaming RPCs.
   - Synchronous and non-blocking asynchronous calls (`:callback`, `grpc-async-call`, `async-call-wait`, `async-call-ready-p`).
   - ASCII and binary (`-bin` Base64) request/response/trailing metadata.
-  - Per-RPC deadlines (`grpc-timeout`), explicit cancellation (`cancel-call`, `call-cancelled-p`), automatic `*current-call*` remaining-deadline and cancellation propagation (`*propagate-context*`, `make-context :propagate`), and percent-encoded `grpc-message` status details across all 17 gRPC status codes.
+  - Per-RPC deadlines (`grpc-timeout`), explicit cancellation (`cancel-call`, `call-cancelled-p`), automatic `*current-call*` remaining-deadline and cancellation propagation (`*propagate-context*`, `make-context :propagate`), percent-encoded `grpc-message` status details across all 17 gRPC status codes, and pure-Lisp `google.rpc.Status` rich error details (`grpc-status-details-bin`, `encode-status-details`, `decode-status-details`, `call-error-status-details`, integrated with `grpc-server-abort` and `grpc-call-error`).
+  - Client and server unary & streaming interceptor chains (`:interceptors` on `make-channel`, `run-grpc-server`, `run-grpc-proto-server`; `make-client-interceptor`, `make-server-interceptor`, `context-with-metadata`, `context-metadata-value`).
+  - Per-RPC credentials (`:call-credentials` on `make-channel` and `make-context`, `make-bearer-token-credentials`, `compose-call-credentials`).
+  - Configurable service-config style unary client retry policy (`:retry-policy` / `make-retry-policy`) with jittered exponential backoff, deadline enforcement, `grpc-previous-rpc-attempts`, and `grpc-retry-pushback-ms` handling.
+  - Pure-Lisp standard gRPC Health Checking (`grpc.health.v1.Health`: `Check`, `List`, and condvar-backed streaming `Watch` via `make-health-service`, `health-set-status`, `health-clear-status`, `health-service-methods`, `health-check`).
+  - Pure-Lisp standard gRPC Server Reflection (`grpc.reflection.v1.ServerReflection` and `v1alpha`: bidi-streaming `ServerReflectionInfo` backed by `cl-protobufs` descriptors via `make-reflection-service`, `reflection-service-methods`, `reflection-list-services`, `reflection-file-containing-symbol`, `reflection-file-by-filename`).
   - Multi-threaded worker pool server (`run-grpc-server`, `run-grpc-proto-server`, `dispatch-requests`).
   - Coexists in the same image with the C-core `#:grpc` package via `#:cl-grpc` and `with-cl-protobufs-rpc` / `install-cl-protobufs-hooks`.
 
@@ -93,6 +98,7 @@ Set these globally (`setf`): most are read on threads `cl-grpc` creates, which d
 
 - `package.lisp` — `#:cl-grpc` package exports
 - `util.lisp` — octet vectors, big-endian I/O, UTF-8, Base64, percent-encoding, `grpc-timeout`, status codes, conditions
+- `status-details.lisp` — pure-Lisp protobuf wire helpers and `google.rpc.Status` (`grpc-status-details-bin`) rich error details
 - `gzip.lisp` — pure-Lisp RFC 1951 DEFLATE and RFC 1952 gzip codec
 - `thread-pool.lisp` — `bordeaux-threads` worker pool
 - `hpack.lisp` — RFC 7541 HPACK & Huffman codec
@@ -100,9 +106,12 @@ Set these globally (`setf`): most are read on threads `cl-grpc` creates, which d
 - `framing.lisp` — gRPC length-prefixed framing, compression headers, metadata & status mapping
 - `http2.lisp` — RFC 7540 HTTP/2 framing, stream multiplexing, and flow control
 - `resolver.lisp` — pluggable name resolver registry, subchannel connectivity states & jittered exponential backoff, `:pick-first` & `:round-robin` load balancing
+- `interceptors.lisp` — client & server interceptor chains, per-RPC `CallCredentials`, and gRFC A6 retry policy
 - `client.lisp` — `channel`, `call`, `async-call`, `grpc-call`, streaming client operations
 - `server.lisp` — `grpc-server`, acceptor loop, `dispatch-requests`, `run-grpc-server`, generic server-credentials hooks
 - `protobuf-integration.lisp` — `cl-protobufs` RPC stub integration
+- `health.lisp` — standard `grpc.health.v1.Health` service (`Check`, `Watch`, `List`)
+- `reflection.lisp` — standard `grpc.reflection.v1` / `v1alpha` Server Reflection service
 
 
 ## Test Suite (`tests/`)
@@ -110,6 +119,7 @@ Set these globally (`setf`): most are read on threads `cl-grpc` creates, which d
 - `hpack-test` — RFC 7541 Appendix C.1/C.2/C.4 vectors, all-256-byte Huffman codec, EOS/padding rejection, dynamic table eviction & resize
 - `http2-test` — UTF-8, Base64, percent-encoding, timeouts, incremental gRPC framing, `PING`, `HEADERS`+`CONTINUATION`, flow control and receive-side backpressure, invalid preface, `RST_STREAM`/`HTTP` status mapping, status after response headers, `PADDED`/`PRIORITY` frames, `GOAWAY` reconnect with calls in flight, oversized header lists, `SETTINGS_HEADER_TABLE_SIZE=0`, `WINDOW_UPDATE` overflow, mid-stream disconnect, size limits & compression errors, pure-Lisp `gzip` codec + end-to-end gRPC gzip + zip-bomb protection, and Unix domain socket gRPC
 - `unit-test` — `thread-pool` concurrency/drain/shutdown, `resolve-server-thread-pool`, `parse-host-port`, all 17 status codes, `get-qualified-method-name`, `:timeout nil`, and `proto-call-error` misuse guards
+- `ecosystem-test` — client & server unary/streaming interceptors, per-RPC `CallCredentials` & bearer tokens, gRFC A6 retry policy (`grpc-previous-rpc-attempts`, `grpc-retry-pushback-ms`, deadline respect), `google.rpc.Status` rich error details (`grpc-status-details-bin`), `grpc.health.v1.Health` (`Check`/`List`/`Watch` condvar updates), and `grpc.reflection.v1`/`v1alpha` Server Reflection
 - `integration-test` — pure-Lisp TCP client↔server across all 4 RPC modes, ASCII/`-bin` metadata, NUL bytes, 150 KiB flow control, Unicode aborts, `UNIMPLEMENTED`, and 12 concurrent multiplexed async calls
 - `cl-protobuf-integration-test` — generated `cl-protobufs` stubs across all 4 RPC modes (one-shot & incremental, with and without `stream-close`), NUL bytes across all modes, `DEADLINE_EXCEEDED`, handler crash recovery, custom server initial/trailing metadata, `:num-acceptors 10`, and concurrent/chained async calls
 - `core-interop-test` — same-image coexistence and bidirectional wire interop between pure-Lisp `#:cl-grpc` and C-core `#:grpc`
