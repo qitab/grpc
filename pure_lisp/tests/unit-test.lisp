@@ -303,6 +303,7 @@ key/value checks, comma-joined -bin values, and the RST_STREAM status table."
   "Validate that requests for transport security fail instead of being ignored."
   (assert-condition error
                     (cl-grpc:run-grpc-server "127.0.0.1:0" nil :server-creds :tls))
-  (assert-condition error
-                    (cl-grpc:with-ssl-channel (channel ("localhost:1" ()))
-                      channel)))
+  (let ((cl-grpc:*ssl-transport-factory* nil))
+    (assert-condition error
+                      (cl-grpc:with-ssl-channel (channel ("localhost:1" ()))
+                        channel))))

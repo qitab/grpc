@@ -429,3 +429,11 @@ connectivity ([::1]:0 via ipv6: and dns:///localhost)."
                      (assert-equal "v6-ok" (call-string ch)))))
             (cl-grpc:stop-grpc-server v6-srv)
             (bordeaux-threads:join-thread v6-thread)))))))
+
+(deftest test-resolver-edge-cases (resolver-suite)
+  "Verify register-resolver rejects NIL and uppercase UNIX:/// targets normalize cleanly."
+  (assert-condition error (cl-grpc:register-resolver "bad-nil" nil))
+  (assert-true (cl-grpc::unix-socket-address-p "UNIX:///tmp/cl-grpc.sock"))
+  (assert-equal "/tmp/cl-grpc.sock" (cl-grpc::parse-unix-address "UNIX:///tmp/cl-grpc.sock"))
+  (assert-equal '("unix:/tmp/cl-grpc.sock")
+                (cl-grpc:resolve-target "UNIX:///tmp/cl-grpc.sock")))

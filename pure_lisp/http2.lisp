@@ -50,16 +50,13 @@
   ;; +h2-error-protocol-error+ (#x1) defined in hpack.lisp.
   (defconstant +h2-error-internal-error+ #x2)
   (defconstant +h2-error-flow-control-error+ #x3)
-  (defconstant +h2-error-settings-timeout+ #x4)
   (defconstant +h2-error-stream-closed+ #x5)
   (defconstant +h2-error-frame-size-error+ #x6)
   (defconstant +h2-error-refused-stream+ #x7)
   (defconstant +h2-error-cancel+ #x8)
   ;; +h2-error-compression-error+ (#x9) defined in hpack.lisp.
-  (defconstant +h2-error-connect-error+ #xa)
   ;; +h2-error-enhance-your-calm+ (#xb) defined in hpack.lisp.
   (defconstant +h2-error-inadequate-security+ #xc)
-  (defconstant +h2-error-http-1-1-required+ #xd)
 
   ;; Flow Control & Frame Defaults
   (defconstant +h2-default-window-size+ 65535)
@@ -75,54 +72,6 @@
   (defconstant +h2-max-pooled-streams+ 64)
   (defconstant +h2-max-ctrl-queue+ 4096)
   (defconstant +h2-close-goaway-write-timeout+ 1.0d0))
-
-;;; Condition Variable Broadcast Helpers
-
-#-sbcl
-(defstruct (%portable-condvar (:constructor %make-portable-condvar))
-  (waiters nil :type list))
-
-(defun make-condvar (&key name)
-  "Creates a condition variable supporting both notify and broadcast."
-  #-sbcl (declare (ignore name))
-  #+sbcl (bordeaux-threads:make-condition-variable :name name)
-  #-sbcl (%make-portable-condvar))
-
-(defun condvar-wait (condvar lock &key timeout)
-  "Waits on CONDVAR while releasing LOCK (which must be held by the caller)."
-  #+sbcl
-  (bordeaux-threads:condition-wait condvar lock :timeout timeout)
-  #-sbcl
-  (let ((sem (bordeaux-threads:make-semaphore))
-        (woken-p nil))
-    (push sem (%portable-condvar-waiters condvar))
-    (bordeaux-threads:release-lock lock)
-    (unwind-protect
-         (setf woken-p (bordeaux-threads:wait-on-semaphore sem :timeout timeout))
-      (bordeaux-threads:acquire-lock lock t)
-      (let ((list (%portable-condvar-waiters condvar)))
-        (if (member sem list :test #'eq)
-            (setf (%portable-condvar-waiters condvar)
-                  (delete sem list :test #'eq :count 1))
-            ;; Removed by condvar-notify/broadcast as we timed out: pass the
-            ;; wakeup to another waiter if any remain.
-            (when (and (not woken-p) list)
-              (condvar-notify condvar)))))))
-
-(defun condvar-notify (condvar)
-  "Wakes one thread waiting on CONDVAR (caller holds associated lock)."
-  #+sbcl (bordeaux-threads:condition-notify condvar)
-  #-sbcl (let ((sem (pop (%portable-condvar-waiters condvar))))
-           (when sem
-             (bordeaux-threads:signal-semaphore sem))))
-
-(defun condvar-broadcast (condvar)
-  "Wakes all threads waiting on CONDVAR (caller holds associated lock)."
-  #+sbcl (sb-thread:condition-broadcast condvar)
-  #-sbcl (let ((sems (%portable-condvar-waiters condvar)))
-           (setf (%portable-condvar-waiters condvar) nil)
-           (dolist (sem sems)
-             (bordeaux-threads:signal-semaphore sem))))
 
 ;;; HTTP/2 Frame Encoding & Decoding
 
@@ -196,7 +145,7 @@
   (grpc-hdr-pos 0 :type fixnum)
   (grpc-msg-buf nil :type (or null octet-vector))
   (grpc-msg-pos 0 :type fixnum)
-  (grpc-msg-len 0 :type fixnum)
+  (grpc-msg-len 0 :type (unsigned-byte 32))
   (grpc-msg-compressed-p nil :type boolean)
   (grpc-msg-error nil)
   ;; Lock-guarded remaining bytes needed to complete the current in-progress
@@ -313,7 +262,6 @@
   (idle-closing-p nil :type boolean)
   (closed-p nil :type boolean)
   (goaway-received-p nil :type boolean)
-  (goaway-error-code nil :type (or null integer))
   (close-error nil)
   (on-new-stream nil :type (or null function))
   (on-close nil :type (or null function))
@@ -742,11 +690,6 @@ any frame bytes were appended."
         (:ping-ack
          (%h2-append-frame-locked conn +h2-frame-ping+ +h2-flag-ack+ 0 (cdr entry))
          (setf wrote-p t))
-        (:window-update
-         (%h2-append-u32-frame-locked conn +h2-frame-window-update+
-                                      (second entry)
-                                      (logand (third entry) #x7FFFFFFF))
-         (setf wrote-p t))
         (:rst-stream
          (%h2-append-u32-frame-locked conn +h2-frame-rst-stream+
                                       (second entry)
@@ -808,7 +751,13 @@ reader thread never blocks on WRITE-LOCK or socket backpressure."
                (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
                  (when (%h2-drain-ctrl-locked conn)
                    (%h2-flush-write-buf-locked conn)))
-             (error ()
+             (error (e)
+               (unless (http2-connection-closed-p conn)
+                 (setf (http2-connection-closed-p conn) t)
+                 (unless (http2-connection-close-error conn)
+                   (setf (http2-connection-close-error conn) e))
+                 (ignore-errors (transport-close (http2-connection-transport conn)))
+                 (%wake-connection-threads conn))
                (return)))
         (bordeaux-threads:with-lock-held ((http2-connection-ctrl-lock conn))
           (setf (http2-connection-ctrl-flushing-p conn) nil)
@@ -992,6 +941,15 @@ Returns number of bytes reserved (<= min(WANTED, +H2-WRITE-BATCH-SIZE+)),
             :status-message
             "HTTP/2 stream or connection closed while sending data"))))
 
+(defun %refund-send-window (conn stream amount)
+  "Returns unused send-window bytes to CONN and STREAM when a DATA send aborts
+before writing frames to the transport."
+  (when (plusp amount)
+    (bordeaux-threads:with-lock-held ((http2-connection-window-lock conn))
+      (incf (http2-connection-conn-send-window conn) amount)
+      (incf (http2-stream-send-window stream) amount)
+      (condvar-broadcast (http2-connection-window-condvar conn)))))
+
 (defun http2-send-data (conn stream payload &key (end-stream nil) (deadline nil))
   "Sends PAYLOAD as one or more HTTP/2 DATA frames on STREAM, respecting
 peer max-frame-size and connection/stream flow-control windows."
@@ -1009,17 +967,24 @@ peer max-frame-size and connection/stream flow-control windows."
                 do (let* ((remaining (- total offset))
                           (grant (%reserve-send-window conn stream remaining deadline)))
                      (%check-send-window-grant stream grant)
-                     (let ((batch-end (+ offset grant)))
+                     (let ((batch-end (+ offset grant))
+                           (aborted-p nil))
                        (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
-                         (let ((max-frame (http2-connection-peer-max-frame-size conn)))
-                           (loop while (< offset batch-end)
-                                 do (let* ((frame-end (min batch-end (+ offset max-frame)))
-                                           (flags (if (and (= frame-end total) end-stream)
-                                                      +h2-flag-end-stream+ 0)))
-                                      (%h2-append-frame-locked
-                                       conn +h2-frame-data+ flags stream-id bytes offset frame-end)
-                                      (setf offset frame-end))))
-                         (%h2-flush-write-buf-locked conn)))))
+                         (if (or (http2-stream-rst-error-code stream)
+                                 (http2-stream-closed-error stream))
+                             (setf aborted-p t)
+                             (let ((max-frame (http2-connection-peer-max-frame-size conn)))
+                               (loop while (< offset batch-end)
+                                     do (let* ((frame-end (min batch-end (+ offset max-frame)))
+                                               (flags (if (and (= frame-end total) end-stream)
+                                                          +h2-flag-end-stream+ 0)))
+                                          (%h2-append-frame-locked
+                                           conn +h2-frame-data+ flags stream-id bytes offset frame-end)
+                                          (setf offset frame-end)))
+                               (%h2-flush-write-buf-locked conn))))
+                       (when aborted-p
+                         (%refund-send-window conn stream grant)
+                         (%check-send-window-grant stream nil)))))
           (when end-stream
             (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
               (setf (http2-stream-end-stream-sent-p stream) t)))))))
@@ -1056,6 +1021,34 @@ COMPRESSION (:GZIP or NIL). Returns (VALUES wire-bytes compressed-p)."
         (values (gzip-compress raw) t)
         (values raw nil))))
 
+(defun %http2-send-grpc-remaining (conn stream bytes compressed-p msg-len start total
+                                   &key end-stream trailers deadline cancel-token)
+  "Sends gRPC wire bytes [START..TOTAL) on STREAM using flow-controlled batches,
+optionally appending TRAILERS (+ END_STREAM) on the final batch."
+  (let ((stream-id (http2-stream-id stream))
+        (offset start))
+    (loop while (< offset total)
+          do (let* ((remaining (- total offset))
+                    (grant (%reserve-send-window conn stream remaining deadline cancel-token)))
+               (%check-send-window-grant stream grant)
+               (let ((batch-end (+ offset grant))
+                     (aborted-p nil))
+                 (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
+                   (if (or (http2-stream-rst-error-code stream)
+                           (http2-stream-closed-error stream))
+                       (setf aborted-p t)
+                       (progn
+                         (%h2-append-grpc-range-locked
+                          conn stream-id compressed-p msg-len bytes offset batch-end total
+                          (and end-stream (null trailers)))
+                         (when (and trailers (= batch-end total))
+                           (%h2-append-headers-locked conn stream-id trailers t))
+                         (%h2-flush-write-buf-locked conn))))
+                 (when aborted-p
+                   (%refund-send-window conn stream grant)
+                   (%check-send-window-grant stream nil))
+                 (setf offset batch-end))))))
+
 (defun http2-send-grpc-message (conn stream payload
                                 &key (end-stream nil) (deadline nil) (trailers nil)
                                      (compression nil))
@@ -1065,31 +1058,22 @@ non-nil, appends the trailing HEADERS (+ END_STREAM) in the same write flush."
   (multiple-value-bind (bytes compressed-p)
       (%prepare-outgoing-grpc-payload payload compression)
     (let* ((msg-len (length bytes))
-           (total (+ 5 msg-len))
-           (stream-id (http2-stream-id stream))
-           (offset 0))
-      (loop while (< offset total)
-            do (let* ((remaining (- total offset))
-                      (grant (%reserve-send-window conn stream remaining deadline)))
-                 (%check-send-window-grant stream grant)
-                 (let ((batch-end (+ offset grant)))
-                   (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
-                     (%h2-append-grpc-range-locked
-                      conn stream-id compressed-p msg-len bytes offset batch-end total
-                      (and end-stream (null trailers)))
-                     (when (and trailers (= batch-end total))
-                       (%h2-append-headers-locked conn stream-id trailers t))
-                     (%h2-flush-write-buf-locked conn))
-                   (setf offset batch-end))))
+           (total (+ 5 msg-len)))
+      (%http2-send-grpc-remaining conn stream bytes compressed-p msg-len 0 total
+                                  :end-stream end-stream
+                                  :trailers trailers
+                                  :deadline deadline)
       (when (or end-stream trailers)
         (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
           (setf (http2-stream-end-stream-sent-p stream) t))))))
 
 (defun http2-send-grpc-unary-response (conn stream response-headers payload trailers
-                                       &key (deadline nil) (compression nil))
+                                       &key (deadline nil) (compression nil)
+                                            (on-headers-sent nil))
   "Sends response HEADERS, gRPC-framed PAYLOAD, and TRAILERS (+ END_STREAM) on
 STREAM. Coalesces all three into a single write flush when the payload fits in
-the send window and write batch."
+the send window and write batch. Calls ON-HEADERS-SENT (if supplied) as soon as
+the initial HEADERS flush completes."
   (multiple-value-bind (bytes compressed-p)
       (%prepare-outgoing-grpc-payload payload compression)
     (let* ((msg-len (length bytes))
@@ -1109,22 +1093,16 @@ the send window and write batch."
               (%h2-append-headers-locked conn stream-id trailers t)
               (setf done-p t))))
         (%h2-flush-write-buf-locked conn))
+      (when on-headers-sent
+        (funcall on-headers-sent))
       (if done-p
           (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
             (setf (http2-stream-end-stream-sent-p stream) t))
-          (let ((offset sent-offset))
-            (loop while (< offset total)
-                  do (let* ((remaining (- total offset))
-                            (grant (%reserve-send-window conn stream remaining deadline)))
-                       (%check-send-window-grant stream grant)
-                       (let ((batch-end (+ offset grant)))
-                         (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
-                           (%h2-append-grpc-range-locked
-                            conn stream-id compressed-p msg-len bytes offset batch-end total nil)
-                           (when (= batch-end total)
-                             (%h2-append-headers-locked conn stream-id trailers t))
-                           (%h2-flush-write-buf-locked conn))
-                         (setf offset batch-end))))
+          (progn
+            (%http2-send-grpc-remaining conn stream bytes compressed-p msg-len
+                                        sent-offset total
+                                        :trailers trailers
+                                        :deadline deadline)
             (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
               (setf (http2-stream-end-stream-sent-p stream) t)))))))
 
@@ -1400,23 +1378,16 @@ when the payload fits in the initial send window and write batch."
           (when end-stream
             (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
               (setf (http2-stream-end-stream-sent-p stream) t)))
-          (let ((offset sent-offset)
-                (stream-id (http2-stream-id stream))
+          (let ((stream-id (http2-stream-id stream))
                 (keep-stream-p nil))
             (unwind-protect
                  (handler-case
                      (progn
-                       (loop while (< offset total)
-                             do (let* ((remaining (- total offset))
-                                       (grant (%reserve-send-window
-                                               conn stream remaining deadline cancel-token)))
-                                  (%check-send-window-grant stream grant)
-                                  (let ((batch-end (+ offset grant)))
-                                    (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
-                                      (%h2-append-grpc-range-locked
-                                       conn stream-id compressed-p msg-len bytes offset batch-end total end-stream)
-                                      (%h2-flush-write-buf-locked conn))
-                                    (setf offset batch-end))))
+                       (%http2-send-grpc-remaining conn stream bytes compressed-p msg-len
+                                                   sent-offset total
+                                                   :end-stream end-stream
+                                                   :deadline deadline
+                                                   :cancel-token cancel-token)
                        (when end-stream
                          (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
                            (setf (http2-stream-end-stream-sent-p stream) t)))
@@ -1755,6 +1726,10 @@ Returns (VALUES buf start end)."
         (error 'http2-protocol-error
                :error-code +h2-error-frame-size-error+
                :message "HEADERS frame with PRIORITY flag too short"))
+      (when (= (read-u31-be payload start) stream-id)
+        (error 'http2-protocol-error
+               :error-code +h2-error-protocol-error+
+               :message "HEADERS PRIORITY stream cannot depend on itself"))
       (incf start 5))
     (if (not (zerop (logand flags +h2-flag-end-headers+)))
         (values payload start end)
@@ -1808,6 +1783,11 @@ Returns (VALUES buf start end)."
               do (case id
                    (#.+h2-setting-header-table-size+
                     (%http2-enqueue-ctrl-or-error conn (cons :encoder-table-size val)))
+                   (#.+h2-setting-enable-push+
+                    (unless (<= val 1)
+                      (error 'http2-protocol-error
+                             :error-code +h2-error-protocol-error+
+                             :message "Invalid SETTINGS_ENABLE_PUSH value")))
                    (#.+h2-setting-max-concurrent-streams+
                     (bordeaux-threads:with-lock-held ((http2-connection-streams-lock conn))
                       (setf (http2-connection-peer-max-concurrent-streams conn) val)
@@ -1993,15 +1973,29 @@ and notifies any registered cancel listeners."
     (when stream
       (%fail-stream-locally conn stream error-code))))
 
-(defun %handle-goaway-frame-buf (conn payload payload-len)
+(defun %handle-priority-frame-buf (conn stream-id payload payload-len)
+  "Validates an HTTP/2 PRIORITY frame (RFC 7540 Section 6.3 & 5.3.1)."
+  (when (zerop stream-id)
+    (error 'http2-protocol-error
+           :error-code +h2-error-protocol-error+
+           :message "PRIORITY frame with stream ID 0"))
+  (unless (= payload-len 5)
+    (%reset-stream conn stream-id +h2-error-frame-size-error+)
+    (return-from %handle-priority-frame-buf))
+  (when (= (read-u31-be payload 0) stream-id)
+    (%reset-stream conn stream-id +h2-error-protocol-error+)))
+
+(defun %handle-goaway-frame-buf (conn stream-id payload payload-len)
+  (unless (zerop stream-id)
+    (error 'http2-protocol-error
+           :error-code +h2-error-protocol-error+
+           :message "GOAWAY frame with non-zero stream ID"))
   (when (< payload-len 8)
     (error 'http2-protocol-error
            :error-code +h2-error-frame-size-error+
            :message "GOAWAY frame shorter than 8 bytes"))
-  (let ((last-stream-id (read-u31-be payload 0))
-        (error-code (read-u32-be payload 4)))
-    (setf (http2-connection-goaway-received-p conn) t
-          (http2-connection-goaway-error-code conn) error-code)
+  (let ((last-stream-id (read-u31-be payload 0)))
+    (setf (http2-connection-goaway-received-p conn) t)
     ;; Wake streams with id > last-stream-id since the peer will not process
     ;; them. The ID refers to streams this endpoint initiated, so a server
     ;; (whose streams are all initiated by the client) has none to fail.
@@ -2094,6 +2088,18 @@ to the connection's on-new-stream callback."
            (http2-send-rst-stream conn stream-id +h2-error-internal-error+)
            (http2-remove-stream conn stream-id)))))))
 
+(defun %mark-truncated-grpc-message-locked (stream)
+  "Records an INTERNAL error on STREAM if END_STREAM arrived mid-gRPC-message.
+Caller holds STREAM's lock."
+  (when (and (http2-stream-grpc-framing-p stream)
+             (null (http2-stream-grpc-msg-error stream))
+             (or (plusp (http2-stream-grpc-hdr-pos stream))
+                 (http2-stream-grpc-msg-buf stream)))
+    (setf (http2-stream-grpc-msg-error stream)
+          (make-condition 'grpc-call-error
+                          :call-error :grpc-status-internal
+                          :status-message "Truncated gRPC message at end of stream"))))
+
 (defun %handle-headers-frame-buf (conn flags stream-id payload payload-len)
   (when (zerop stream-id)
     (error 'http2-protocol-error
@@ -2118,55 +2124,64 @@ to the connection's on-new-stream callback."
              (if existing
                  (%reset-stream conn stream-id +h2-error-enhance-your-calm+)
                  (when (eq (http2-connection-role conn) :server)
+                   (unless (and (oddp stream-id)
+                                (> stream-id (http2-connection-last-peer-stream-id conn)))
+                     (error 'http2-protocol-error
+                            :error-code +h2-error-protocol-error+
+                            :message (format nil "Invalid new stream ID ~D" stream-id)))
                    (bordeaux-threads:with-lock-held ((http2-connection-streams-lock conn))
-                     (setf (http2-connection-last-peer-stream-id conn)
-                           (max (http2-connection-last-peer-stream-id conn) stream-id)))
+                     (setf (http2-connection-last-peer-stream-id conn) stream-id))
                    (http2-send-rst-stream conn stream-id +h2-error-enhance-your-calm+))))
             ((eq (http2-connection-role conn) :server)
              (if existing
-                 ;; Trailers from the client.
-                 (bordeaux-threads:with-lock-held ((http2-stream-lock existing))
-                   (setf (http2-stream-trailers existing) headers
-                         (http2-stream-trailers-received-p existing) t)
-                   (when end-stream-p
-                     (when (and (http2-stream-grpc-framing-p existing)
-                                (null (http2-stream-grpc-msg-error existing))
-                                (or (plusp (http2-stream-grpc-hdr-pos existing))
-                                    (http2-stream-grpc-msg-buf existing)))
-                       (setf (http2-stream-grpc-msg-error existing)
-                             (make-condition 'grpc-call-error
-                                             :call-error :grpc-status-internal
-                                             :status-message "Truncated gRPC message at end of stream")))
-                     (setf (http2-stream-end-stream-received-p existing) t)
-                     (condvar-broadcast (http2-stream-condvar existing))))
+                 ;; Trailers from the client (RFC 7540 Section 8.1: must carry END_STREAM).
+                 (let ((reset-code nil))
+                   (bordeaux-threads:with-lock-held ((http2-stream-lock existing))
+                     (cond
+                       ((http2-stream-end-stream-received-p existing)
+                        (setf reset-code +h2-error-stream-closed+))
+                       ((not end-stream-p)
+                        (setf reset-code +h2-error-protocol-error+))
+                       (t
+                        (setf (http2-stream-trailers existing) headers
+                              (http2-stream-trailers-received-p existing) t)
+                        (%mark-truncated-grpc-message-locked existing)
+                        (setf (http2-stream-end-stream-received-p existing) t)
+                        (condvar-broadcast (http2-stream-condvar existing)))))
+                   (when reset-code
+                     (%reset-stream conn stream-id reset-code)))
                  (%accept-new-stream conn stream-id headers end-stream-p)))
             (existing
-             (bordeaux-threads:with-lock-held ((http2-stream-lock existing))
-               (if (http2-stream-response-headers-received-p existing)
-                   (setf (http2-stream-trailers existing) headers
-                         (http2-stream-trailers-received-p existing) t)
-                   (progn
-                     (setf (http2-stream-response-headers existing) headers
-                           (http2-stream-response-headers-received-p existing) t
-                           (http2-stream-recv-encoding existing)
-                           (parse-grpc-encoding headers))
-                     (when end-stream-p
-                       ;; Trailers-Only response (RFC 7540 + gRPC spec)
-                       (setf (http2-stream-trailers existing) headers
-                             (http2-stream-trailers-received-p existing) t))))
-               (when end-stream-p
-                 (when (and (http2-stream-grpc-framing-p existing)
-                            (null (http2-stream-grpc-msg-error existing))
-                            (or (plusp (http2-stream-grpc-hdr-pos existing))
-                                (http2-stream-grpc-msg-buf existing)))
-                   (setf (http2-stream-grpc-msg-error existing)
-                         (make-condition 'grpc-call-error
-                                         :call-error :grpc-status-internal
-                                         :status-message "Truncated gRPC message at end of stream")))
-                 (setf (http2-stream-end-stream-received-p existing) t)
-                 (condvar-broadcast (http2-stream-condvar existing))))
-             (when end-stream-p
-               (%notify-end-stream conn existing)))))))))
+             (let ((reset-code nil))
+               (bordeaux-threads:with-lock-held ((http2-stream-lock existing))
+                 (cond
+                   ((http2-stream-end-stream-received-p existing)
+                    (setf reset-code +h2-error-stream-closed+))
+                   ((and (http2-stream-response-headers-received-p existing)
+                         (not end-stream-p))
+                    (setf reset-code +h2-error-protocol-error+))
+                   (t
+                    (if (http2-stream-response-headers-received-p existing)
+                        (setf (http2-stream-trailers existing) headers
+                              (http2-stream-trailers-received-p existing) t)
+                        (progn
+                          (setf (http2-stream-response-headers existing) headers
+                                (http2-stream-response-headers-received-p existing) t
+                                (http2-stream-recv-encoding existing)
+                                (parse-grpc-encoding headers))
+                          (when end-stream-p
+                            ;; Trailers-Only response (RFC 7540 + gRPC spec)
+                            (setf (http2-stream-trailers existing) headers
+                                  (http2-stream-trailers-received-p existing) t))))
+                    (when end-stream-p
+                      (%mark-truncated-grpc-message-locked existing)
+                      (setf (http2-stream-end-stream-received-p existing) t)
+                      (condvar-broadcast (http2-stream-condvar existing))))))
+               (cond
+                 (reset-code
+                  (%reset-stream conn stream-id reset-code))
+                 (end-stream-p
+                  (%notify-end-stream conn existing)))))))))))
 
 (defun %handle-raw-data-frame (conn flags stream-id flow-len stream)
   "Handles a DATA frame for a raw (non-gRPC-framing) HTTP/2 STREAM."
@@ -2174,7 +2189,7 @@ to the connection's on-new-stream callback."
          (payload (make-octet-vector flow-len))
          (discarded flow-len)
          (stream-increment 0)
-         (stream-overrun-p nil))
+         (reset-code nil))
     (when (plusp flow-len)
       (%read-exact-or-protocol-error
        (http2-connection-transport conn) payload 0 flow-len
@@ -2183,8 +2198,10 @@ to the connection's on-new-stream callback."
       (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
         (cond
           ((http2-stream-removed-p stream))
+          ((http2-stream-end-stream-received-p stream)
+           (setf reset-code +h2-error-stream-closed+))
           ((> flow-len (http2-stream-recv-window stream))
-           (setf stream-overrun-p t))
+           (setf reset-code +h2-error-flow-control-error+))
           (t
            (let ((data (if (and (= start 0) (= end flow-len))
                            payload
@@ -2198,9 +2215,9 @@ to the connection's on-new-stream callback."
              (when end-stream-p
                (setf (http2-stream-end-stream-received-p stream) t))
              (condvar-broadcast (http2-stream-condvar stream))))))
-      (when stream-overrun-p
-        (%reset-stream conn stream-id +h2-error-flow-control-error+))
-      (when (and end-stream-p (not stream-overrun-p))
+      (when reset-code
+        (%reset-stream conn stream-id reset-code))
+      (when (and end-stream-p (null reset-code))
         (%notify-end-stream conn stream)))
     (when (plusp stream-increment)
       (%http2-enqueue-window-update conn stream-id stream-increment))
@@ -2251,14 +2268,17 @@ into their final octet-vectors without intermediate chunk allocations or copies.
                  :message "Padding length exceeds frame payload"))
         (setf data-len (- flow-len 1 pad-len)))
       (let ((drop-p nil)
-            (stream-overrun-p nil)
+            (reset-code nil)
             (max-recv (http2-stream-max-recv-msg-size stream)))
         (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
           (cond
             ((http2-stream-removed-p stream)
              (setf drop-p t))
+            ((http2-stream-end-stream-received-p stream)
+             (setf reset-code +h2-error-stream-closed+
+                   drop-p t))
             ((> flow-len (http2-stream-recv-window stream))
-             (setf stream-overrun-p t
+             (setf reset-code +h2-error-flow-control-error+
                    drop-p t))
             ((http2-stream-grpc-msg-error stream)
              (decf (http2-stream-recv-window stream) flow-len)
@@ -2270,9 +2290,9 @@ into their final octet-vectors without intermediate chunk allocations or copies.
              (decf (http2-stream-recv-window stream) flow-len))))
         (when drop-p
           (%drain-transport-bytes conn (+ data-len pad-len))
-          (when stream-overrun-p
-            (%reset-stream conn stream-id +h2-error-flow-control-error+))
-          (when (and end-stream-p (not stream-overrun-p))
+          (when reset-code
+            (%reset-stream conn stream-id reset-code))
+          (when (and end-stream-p (null reset-code))
             (%notify-end-stream conn stream))
           (%credit-connection-recv-window conn flow-len)
           (return-from %handle-data-frame-streaming))
@@ -2538,7 +2558,8 @@ into their final octet-vectors without intermediate chunk allocations or copies.
                     (let ((buf (%read-frame-payload-into-scratch conn len)))
                       (%handle-headers-frame-buf conn flags stream-id buf len)))
                    (#.+h2-frame-priority+
-                    (%drain-transport-bytes conn len))
+                    (let ((buf (%read-frame-payload-into-scratch conn len)))
+                      (%handle-priority-frame-buf conn stream-id buf len)))
                    (#.+h2-frame-rst-stream+
                     (let ((buf (%read-frame-payload-into-scratch conn len)))
                       (%handle-rst-stream-frame-buf conn stream-id buf len)))
@@ -2555,7 +2576,7 @@ into their final octet-vectors without intermediate chunk allocations or copies.
                       (%handle-ping-frame-buf conn flags stream-id buf len)))
                    (#.+h2-frame-goaway+
                     (let ((buf (%read-frame-payload-into-scratch conn len)))
-                      (%handle-goaway-frame-buf conn buf len)))
+                      (%handle-goaway-frame-buf conn stream-id buf len)))
                    (#.+h2-frame-window-update+
                     (let ((buf (%read-frame-payload-into-scratch conn len)))
                       (%handle-window-update-frame-buf conn stream-id buf len)))
@@ -2690,7 +2711,7 @@ into their final octet-vectors without intermediate chunk allocations or copies.
            (close-http2-connection conn :send-goaway-p nil :wait-p nil)
            (return))
           ((and (consp action) (eq (car action) :send-ping))
-           (%http2-enqueue-ping conn (cdr action) :ack nil)))))))
+           (%http2-enqueue-ping conn (cdr action) :ack nil :force-p t)))))))
 
 (defun http2-start-graceful-shutdown (conn)
   "Phase 1 of RFC 7540 Section 6.8 two-phase graceful server shutdown: sends

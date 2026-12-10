@@ -56,8 +56,6 @@
 (defconstant +ssl-verify-none+ 0)
 (defconstant +ssl-verify-peer+ 1)
 (defconstant +ssl-verify-fail-if-no-peer-cert+ 2)
-(defconstant +ssl-error-none+ 0)
-(defconstant +ssl-error-ssl+ 1)
 (defconstant +ssl-error-want-read+ 2)
 (defconstant +ssl-error-want-write+ 3)
 (defconstant +ssl-error-zero-return+ 6)
@@ -348,14 +346,15 @@
 (defmacro %with-pem-mem-bio ((bio-var pem-bytes) &body body)
   (let ((bytes-var (gensym "BYTES"))
         (len-var (gensym "LEN"))
-        (buf-var (gensym "BUF")))
+        (buf-var (gensym "BUF"))
+        (idx-var (gensym "I")))
     `(let* ((,bytes-var ,pem-bytes)
             (,len-var (length ,bytes-var)))
        (when (zerop ,len-var)
          (error "Empty PEM input supplied to cl-grpc TLS"))
        (cffi:with-foreign-pointer (,buf-var ,len-var)
-         (dotimes (i ,len-var)
-           (setf (cffi:mem-aref ,buf-var :uint8 i) (aref ,bytes-var i)))
+         (dotimes (,idx-var ,len-var)
+           (setf (cffi:mem-aref ,buf-var :uint8 ,idx-var) (aref ,bytes-var ,idx-var)))
          (let ((,bio-var (%bio-new-mem-buf ,buf-var ,len-var)))
            (when (cffi:null-pointer-p ,bio-var)
              (error "BIO_new_mem_buf failed: ~A" (%openssl-error-string)))
@@ -520,6 +519,7 @@ transport via OpenSSL memory BIOs."))
   (ignore-errors (transport-close (tls-transport-inner tr)))
   (bordeaux-threads:with-lock-held ((tls-transport-ssl-lock tr))
     #+sbcl (sb-ext:cancel-finalization tr)
+    #+ccl (ccl:cancel-terminate-when-unreachable tr)
     (setf (tls-transport-rbio tr) nil
           (tls-transport-wbio tr) nil)
     (%free-tls-boxes (tls-transport-ssl-box tr)
@@ -617,7 +617,18 @@ Returns (VALUES REC-BUF TOTAL-LEN) on success, or (VALUES NIL 0) on clean EOF."
                 (setf err-str (%openssl-error-string))))
             (setf wire-out (%tls-drain-wbio-locked tr))))
         (when wire-out
-          (transport-write-all inner wire-out))
+          (flet ((flush-wire ()
+                   (if deadline
+                       (let ((rem (- deadline (monotonic-time-seconds))))
+                         (unless (plusp rem)
+                           (error 'transport-timeout))
+                         (transport-write-all inner wire-out :timeout rem))
+                       (transport-write-all inner wire-out))))
+            (if (or (= rc 1)
+                    (= err +ssl-error-want-read+)
+                    (= err +ssl-error-want-write+))
+                (flush-wire)
+                (ignore-errors (flush-wire)))))
         (cond
           ((= rc 1)
            (return t))
@@ -641,9 +652,13 @@ Returns (VALUES REC-BUF TOTAL-LEN) on success, or (VALUES NIL 0) on clean EOF."
     (return-from transport-write-all t))
   (let* ((vec (ensure-octet-vector buffer))
          (inner (tls-transport-inner tr))
-         (deadline (if timeout
-                       (+ (monotonic-time-seconds) (float timeout 1.0d0))
-                       *transport-write-deadline*))
+         (deadline (let ((explicit (when timeout
+                                     (+ (monotonic-time-seconds) (float timeout 1.0d0))))
+                         (inherited *transport-write-deadline*))
+                     (cond
+                       ((and explicit inherited) (min explicit inherited))
+                       (explicit explicit)
+                       (t inherited))))
          (*transport-write-deadline* deadline)
          (pos start))
     (declare (type octet-vector vec) (type fixnum start end pos))
@@ -684,7 +699,7 @@ Returns (VALUES REC-BUF TOTAL-LEN) on success, or (VALUES NIL 0) on clean EOF."
                    (incf pos written))))))
   t)
 
-(defun %tls-flush-pending-wbio (tr)
+(defun %tls-flush-pending-wbio (tr &optional deadline)
   "Flushes any outgoing control records (e.g. TLS 1.3 KeyUpdate or alerts)
 produced during SSL_read while preserving write-lock ordering."
   (bordeaux-threads:with-lock-held ((tls-transport-write-lock tr))
@@ -692,7 +707,11 @@ produced during SSL_read while preserving write-lock ordering."
             (bordeaux-threads:with-lock-held ((tls-transport-ssl-lock tr))
               (%tls-drain-wbio-locked tr))))
       (when wire-out
-        (ignore-errors (transport-write-all (tls-transport-inner tr) wire-out))))))
+        (ignore-errors
+          (if deadline
+              (let ((rem (max 0.0d0 (- deadline (monotonic-time-seconds)))))
+                (transport-write-all (tls-transport-inner tr) wire-out :timeout rem))
+              (transport-write-all (tls-transport-inner tr) wire-out)))))))
 
 (defmethod transport-read-exact ((tr tls-transport) buffer
                                  &key (start 0) (end (length buffer)) timeout)
@@ -748,7 +767,7 @@ produced during SSL_read while preserving write-lock ordering."
                                                   (not (cffi:null-pointer-p wbio))
                                                   (plusp (%bio-ctrl-pending wbio)))))))))
                            (when has-wbio
-                             (%tls-flush-pending-wbio tr))
+                             (%tls-flush-pending-wbio tr deadline))
                            (cond
                              (closed-now
                               (if (= pos start)
@@ -908,6 +927,7 @@ and hostname verification over INNER-TRANSPORT. Returns a TLS-TRANSPORT."
            ;; Close only SSL/CTX handles; caller decides whether to close inner-transport.
            (bordeaux-threads:with-lock-held ((tls-transport-ssl-lock tr))
              #+sbcl (sb-ext:cancel-finalization tr)
+             #+ccl (ccl:cancel-terminate-when-unreachable tr)
              (setf (tls-transport-closed-p tr) t
                    (tls-transport-rbio tr) nil
                    (tls-transport-wbio tr) nil)
@@ -954,7 +974,6 @@ client handshake, and returns a TLS-TRANSPORT."
   "TLS server credentials backed by a configured OpenSSL SSL_CTX."
   (ctx-box (list nil) :type cons)
   (lock (bordeaux-threads:make-lock "tls-server-creds-lock"))
-  (client-certificate-request :grpc-ssl-dont-request-client-certificate :type keyword)
   (verify-client-p nil :type boolean)
   (authorizer nil :type (or null function symbol))
   (reject-mode :permission-denied :type keyword))
@@ -968,6 +987,7 @@ client handshake, and returns a TLS-TRANSPORT."
              (cur (car box)))
         (when (and cur (not (cffi:null-pointer-p cur)))
           #+sbcl (sb-ext:cancel-finalization creds)
+          #+ccl (ccl:cancel-terminate-when-unreachable creds)
           (setf (car box) nil
                 ctx cur))))
     (when ctx
@@ -1056,7 +1076,6 @@ client handshake, and returns a TLS-TRANSPORT."
             (let* ((box (list ctx))
                    (creds (%make-ssl-server-credentials
                            :ctx-box box
-                           :client-certificate-request client-certificate-request
                            :verify-client-p verify-client-p
                            :authorizer authz-fn
                            :reject-mode mode)))
@@ -1153,6 +1172,7 @@ using SSL-SERVER-CREDENTIALS CREDS. Returns a TLS-TRANSPORT."
           (tr
            (bordeaux-threads:with-lock-held ((tls-transport-ssl-lock tr))
              #+sbcl (sb-ext:cancel-finalization tr)
+             #+ccl (ccl:cancel-terminate-when-unreachable tr)
              (setf (tls-transport-closed-p tr) t
                    (tls-transport-rbio tr) nil
                    (tls-transport-wbio tr) nil)

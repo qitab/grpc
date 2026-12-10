@@ -11,6 +11,9 @@
 (defvar *default-thread-pool-size* 16
   "Default maximum number of worker threads in a gRPC thread pool.")
 
+(defvar *current-thread-pool* nil
+  "Bound dynamically on worker threads to their owning THREAD-POOL.")
+
 (defstruct (thread-pool (:constructor %make-thread-pool))
   "A thread-safe pool of bordeaux-threads worker threads executing queued tasks."
   (name "cl-gRPC Worker" :type string)
@@ -19,9 +22,9 @@
   (tasks-tail nil :type list)
   (pending-tasks 0 :type fixnum)
   (lock (bordeaux-threads:make-lock "cl-grpc-thread-pool-lock"))
-  (condvar (bordeaux-threads:make-condition-variable :name "cl-grpc-thread-pool-cv"))
-  (idle-condvar (bordeaux-threads:make-condition-variable :name "cl-grpc-thread-pool-idle-cv"))
-  (spawn-condvar (bordeaux-threads:make-condition-variable :name "cl-grpc-thread-pool-spawn-cv"))
+  (condvar (make-condvar :name "cl-grpc-thread-pool-cv"))
+  (idle-condvar (make-condvar :name "cl-grpc-thread-pool-idle-cv"))
+  (spawn-condvar (make-condvar :name "cl-grpc-thread-pool-spawn-cv"))
   (threads nil :type list)
   (num-threads 0 :type fixnum)
   (spawning-threads 0 :type fixnum)
@@ -52,7 +55,9 @@
 
 (defun %thread-pool-worker-loop (pool)
   "Worker loop that pulls and executes tasks from POOL until shut down."
-  (let ((completed-prev-p nil))
+  (let ((*current-thread-pool* pool)
+        (completed-prev-p nil)
+        (replacement-id nil))
     (unwind-protect
          (loop
            (let ((task nil))
@@ -62,35 +67,39 @@
                  (setf completed-prev-p nil)
                  (when (and (null (thread-pool-tasks-head pool))
                             (zerop (thread-pool-active-tasks pool)))
-                   (bordeaux-threads:condition-notify
-                    (thread-pool-idle-condvar pool))))
+                   (condvar-broadcast (thread-pool-idle-condvar pool))))
                (loop
                  (setf task (%dequeue-task pool))
                  (when task
                    (incf (thread-pool-active-tasks pool))
+                   (setf completed-prev-p t)
                    (when (and (thread-pool-tasks-head pool)
                               (plusp (thread-pool-idle-threads pool)))
-                     (bordeaux-threads:condition-notify (thread-pool-condvar pool)))
+                     (condvar-notify (thread-pool-condvar pool)))
                    (return))
                  (when (thread-pool-shutdown-p pool)
-                   (bordeaux-threads:condition-notify (thread-pool-condvar pool))
                    (return))
                  (incf (thread-pool-idle-threads pool))
                  (unwind-protect
-                      (bordeaux-threads:condition-wait
-                       (thread-pool-condvar pool)
-                       (thread-pool-lock pool))
+                      (condvar-wait (thread-pool-condvar pool)
+                                    (thread-pool-lock pool))
                    (decf (thread-pool-idle-threads pool)))))
              (unless task
                (return))
-             (setf completed-prev-p t)
              (ignore-errors (funcall task))))
       (bordeaux-threads:with-lock-held ((thread-pool-lock pool))
         (when completed-prev-p
           (decf (thread-pool-active-tasks pool)))
         (decf (thread-pool-num-threads pool))
-        (bordeaux-threads:condition-notify (thread-pool-condvar pool))
-        (bordeaux-threads:condition-notify (thread-pool-idle-condvar pool))))))
+        (when (and (not (thread-pool-shutdown-p pool))
+                   (thread-pool-tasks-head pool)
+                   (zerop (thread-pool-num-threads pool)))
+          (incf (thread-pool-num-threads pool))
+          (incf (thread-pool-spawning-threads pool))
+          (setf replacement-id (incf (thread-pool-next-thread-id pool))))
+        (condvar-broadcast (thread-pool-idle-condvar pool)))
+      (when replacement-id
+        (ignore-errors (%spawn-thread-pool-worker pool replacement-id))))))
 
 (defun %spawn-thread-pool-worker (pool thread-id)
   "Spawns a worker thread for POOL with reserved THREAD-ID outside POOL's lock
@@ -107,7 +116,8 @@ and registers it on POOL. Rolls back num-threads if thread creation fails."
         (if thread
             (push thread (thread-pool-threads pool))
             (decf (thread-pool-num-threads pool)))
-        (bordeaux-threads:condition-notify (thread-pool-spawn-condvar pool))))
+        (condvar-broadcast (thread-pool-spawn-condvar pool))
+        (condvar-broadcast (thread-pool-idle-condvar pool))))
     thread))
 
 (defun make-thread-pool (&key (name "cl-gRPC Worker")
@@ -122,17 +132,20 @@ MIN-THREADS initially spawned workers."
           (min-threads)
           "MIN-THREADS must be between 0 and MAX-THREADS (~D), got ~S."
           max-threads min-threads)
-  (let ((pool (%make-thread-pool :name name :max-threads max-threads)))
-    (when (plusp min-threads)
-      (let ((ids nil))
-        (bordeaux-threads:with-lock-held ((thread-pool-lock pool))
-          (dotimes (i min-threads)
-            (incf (thread-pool-num-threads pool))
-            (incf (thread-pool-spawning-threads pool))
-            (push (incf (thread-pool-next-thread-id pool)) ids)))
-        (dolist (id (nreverse ids))
-          (%spawn-thread-pool-worker pool id))))
-    pool))
+  (let ((pool (%make-thread-pool :name name :max-threads max-threads))
+        (ok nil))
+    (unwind-protect
+         (progn
+           (dotimes (i min-threads)
+             (let ((id (bordeaux-threads:with-lock-held ((thread-pool-lock pool))
+                         (incf (thread-pool-num-threads pool))
+                         (incf (thread-pool-spawning-threads pool))
+                         (incf (thread-pool-next-thread-id pool)))))
+               (%spawn-thread-pool-worker pool id)))
+           (setf ok t)
+           pool)
+      (unless ok
+        (ignore-errors (shutdown-thread-pool pool :wait-p nil))))))
 
 (defun thread-pool-submit (pool task-fn)
   "Submits TASK-FN (a zero-argument function) to POOL for execution.
@@ -148,7 +161,7 @@ Returns T if queued, or NIL if POOL has already been shut down."
         (let ((free-workers (- (thread-pool-num-threads pool)
                                (thread-pool-active-tasks pool))))
           (when (plusp (thread-pool-idle-threads pool))
-            (bordeaux-threads:condition-notify (thread-pool-condvar pool)))
+            (condvar-notify (thread-pool-condvar pool)))
           (when (and (> (thread-pool-pending-tasks pool) free-workers)
                      (< (thread-pool-num-threads pool)
                         (thread-pool-max-threads pool)))
@@ -165,33 +178,33 @@ Returns T if queued, or NIL if POOL has already been shut down."
   (bordeaux-threads:with-lock-held ((thread-pool-lock pool))
     (loop while (or (thread-pool-tasks-head pool)
                     (plusp (thread-pool-active-tasks pool)))
-          do (bordeaux-threads:condition-wait
-              (thread-pool-idle-condvar pool)
-              (thread-pool-lock pool)))
-    (bordeaux-threads:condition-notify (thread-pool-idle-condvar pool)))
+          do (condvar-wait (thread-pool-idle-condvar pool)
+                           (thread-pool-lock pool))))
   t)
 
 (defun shutdown-thread-pool (pool &key (wait-p t))
   "Initiates shutdown of POOL so no new tasks are accepted and workers exit
 once all queued tasks drain. When WAIT-P is true, joins all worker threads."
   (declare (type thread-pool pool))
-  (let ((threads nil))
+  (let ((threads nil)
+        (min-remaining (if (eq *current-thread-pool* pool) 1 0)))
     (bordeaux-threads:with-lock-held ((thread-pool-lock pool))
       (setf (thread-pool-shutdown-p pool) t)
       (when wait-p
         (loop while (plusp (thread-pool-spawning-threads pool))
-              do (bordeaux-threads:condition-wait
-                  (thread-pool-spawn-condvar pool)
-                  (thread-pool-lock pool)))
-        (bordeaux-threads:condition-notify (thread-pool-spawn-condvar pool)))
-      (dotimes (i (max 1 (thread-pool-num-threads pool)))
-        (bordeaux-threads:condition-notify (thread-pool-condvar pool)))
+              do (condvar-wait (thread-pool-spawn-condvar pool)
+                               (thread-pool-lock pool))))
+      (condvar-broadcast (thread-pool-condvar pool))
       (when wait-p
         (setf threads (thread-pool-threads pool)
-              (thread-pool-threads pool) nil)))
+              (thread-pool-threads pool) nil)
+        (unless threads
+          (loop while (> (thread-pool-num-threads pool) min-remaining)
+                do (condvar-wait (thread-pool-idle-condvar pool)
+                                 (thread-pool-lock pool))))))
     (when wait-p
       (let ((current (bordeaux-threads:current-thread)))
         (dolist (thread threads)
           (unless (eq thread current)
-            (bordeaux-threads:join-thread thread))))))
+            (ignore-errors (bordeaux-threads:join-thread thread)))))))
   t)

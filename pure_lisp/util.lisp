@@ -67,7 +67,8 @@ hitting CALL-ARGUMENTS-LIMIT."
 ;;; Big-Endian Integer Helpers
 
 (declaim (inline read-u16-be read-u24-be read-u31-be read-u32-be
-                 write-u16-be write-u24-be write-u32-be))
+                 write-u16-be write-u24-be write-u32-be
+                 read-u32-le write-u32-le))
 
 (defun read-u16-be (buf offset)
   (declare (type octet-vector buf) (type fixnum offset))
@@ -112,6 +113,21 @@ hitting CALL-ARGUMENTS-LIMIT."
         (aref buf (+ offset 3)) (ldb (byte 8 0) value))
   value)
 
+(defun read-u32-le (buf offset)
+  (declare (type octet-vector buf) (type fixnum offset))
+  (logior (aref buf offset)
+          (ash (aref buf (+ offset 1)) 8)
+          (ash (aref buf (+ offset 2)) 16)
+          (ash (aref buf (+ offset 3)) 24)))
+
+(defun write-u32-le (buf offset value)
+  (declare (type octet-vector buf) (type fixnum offset))
+  (setf (aref buf offset) (ldb (byte 8 0) value)
+        (aref buf (+ offset 1)) (ldb (byte 8 8) value)
+        (aref buf (+ offset 2)) (ldb (byte 8 16) value)
+        (aref buf (+ offset 3)) (ldb (byte 8 24) value))
+  value)
+
 ;;; Pure-Lisp UTF-8 Encoding / Decoding
 
 (defun utf8-byte-length (string)
@@ -131,14 +147,8 @@ hitting CALL-ARGUMENTS-LIMIT."
 (defun string-to-utf8 (string)
   "Encodes STRING to a UTF-8 octet-vector."
   (declare (type string string))
-  (let ((len (length string))
-        (out-len 0))
-    (dotimes (i len)
-      (let ((code (char-code (char string i))))
-        (incf out-len (cond ((< code #x80) 1)
-                            ((< code #x800) 2)
-                            ((< code #x10000) 3)
-                            (t 4)))))
+  (let* ((len (length string))
+         (out-len (utf8-byte-length string)))
     (let ((out (make-octet-vector out-len))
           (pos 0))
       (dotimes (i len)
@@ -639,3 +649,51 @@ detail entries, or raw google.rpc.Status protobuf bytes)."
   (client-stream nil :type boolean)
   (input-streaming-p nil :type boolean)
   (output-streaming-p nil :type boolean))
+
+;;; Portable Condition Variable Helpers (with Broadcast)
+
+#-sbcl
+(defstruct (%portable-condvar (:constructor %make-portable-condvar))
+  (waiters nil :type list))
+
+(defun make-condvar (&key name)
+  "Creates a condition variable supporting both notify and broadcast."
+  #-sbcl (declare (ignore name))
+  #+sbcl (bordeaux-threads:make-condition-variable :name name)
+  #-sbcl (%make-portable-condvar))
+
+(defun condvar-wait (condvar lock &key timeout)
+  "Waits on CONDVAR while releasing LOCK (which must be held by the caller)."
+  #+sbcl
+  (bordeaux-threads:condition-wait condvar lock :timeout timeout)
+  #-sbcl
+  (let ((sem (bordeaux-threads:make-semaphore))
+        (woken-p nil))
+    (push sem (%portable-condvar-waiters condvar))
+    (bordeaux-threads:release-lock lock)
+    (unwind-protect
+         (setf woken-p (bordeaux-threads:wait-on-semaphore sem :timeout timeout))
+      (bordeaux-threads:acquire-lock lock t)
+      (let ((list (%portable-condvar-waiters condvar)))
+        (if (member sem list :test #'eq)
+            (setf (%portable-condvar-waiters condvar)
+                  (delete sem list :test #'eq :count 1))
+            ;; Removed by condvar-notify/broadcast as we timed out: pass the
+            ;; wakeup to another waiter if any remain.
+            (when (and (not woken-p) list)
+              (condvar-notify condvar)))))))
+
+(defun condvar-notify (condvar)
+  "Wakes one thread waiting on CONDVAR (caller holds associated lock)."
+  #+sbcl (bordeaux-threads:condition-notify condvar)
+  #-sbcl (let ((sem (pop (%portable-condvar-waiters condvar))))
+           (when sem
+             (bordeaux-threads:signal-semaphore sem))))
+
+(defun condvar-broadcast (condvar)
+  "Wakes all threads waiting on CONDVAR (caller holds associated lock)."
+  #+sbcl (sb-thread:condition-broadcast condvar)
+  #-sbcl (let ((sems (%portable-condvar-waiters condvar)))
+           (setf (%portable-condvar-waiters condvar) nil)
+           (dolist (sem sems)
+             (bordeaux-threads:signal-semaphore sem))))

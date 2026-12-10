@@ -45,7 +45,8 @@ RESOLVER-FN is called as (FUNCALL RESOLVER-FN BODY FULL-TARGET) and must return
 a non-empty list of endpoint address strings. Optional PREFIXES is a list of
 non-empty target string prefixes that also dispatch to SCHEME (longest prefix
 wins)."
-  (unless (or (functionp resolver-fn) (symbolp resolver-fn))
+  (unless (or (functionp resolver-fn)
+              (and (symbolp resolver-fn) (not (null resolver-fn))))
     (error "RESOLVER-FN must be a function designator, got ~S" resolver-fn))
   (%validate-resolver-prefixes prefixes)
   (let ((key (%normalize-scheme-name scheme)))
@@ -438,68 +439,71 @@ releases SC's lock while dialing so concurrent close never stalls."
       (return-from subchannel-get-connection (values fast-conn :ready nil))))
   (let ((to-close nil)
         (should-connect nil))
-    (%with-cancel-token-waker
-        (cancel-token
-         (lambda ()
+    (unwind-protect
+         (%with-cancel-token-waker
+             (cancel-token
+              (lambda ()
+                (bordeaux-threads:with-lock-held ((subchannel-lock sc))
+                  (condvar-broadcast (subchannel-connect-cv sc)))))
            (bordeaux-threads:with-lock-held ((subchannel-lock sc))
-             (condvar-broadcast (subchannel-connect-cv sc)))))
-      (bordeaux-threads:with-lock-held ((subchannel-lock sc))
-        (loop
-          (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-            (error 'grpc-call-error
-                   :call-error :grpc-status-cancelled
-                   :status-message "Call cancelled"))
-          (setf to-close (or (%subchannel-retire-stale-conn-locked sc) to-close))
-          (let ((state (subchannel-state sc))
-                (conn (subchannel-connection sc)))
-            (cond
-              ((eq state :shutdown)
-               (return-from subchannel-get-connection (values nil :shutdown nil)))
-              ((and conn (http2-connection-accepting-streams-p conn))
-               (setf (subchannel-state sc) :ready)
-               (return-from subchannel-get-connection (values conn :ready nil)))
-              ((eq state :connecting)
-               ;; Another thread is already dialing this subchannel; wait for it.
-               (let ((gen (subchannel-connect-generation sc))
-                     (wait-timeout nil))
-                 (when deadline
-                   (let ((rem (- deadline (monotonic-time-seconds))))
-                     (when (<= rem 0.0d0)
-                       (return-from subchannel-get-connection
-                         (values nil :deadline-exceeded
-                                 (make-condition 'grpc-call-error
-                                                 :call-error :grpc-status-deadline-exceeded
-                                                 :status-message
-                                                 "Deadline exceeded waiting for channel connect"))))
-                     (setf wait-timeout (max 0.001d0 rem))))
-                 (condvar-wait (subchannel-connect-cv sc) (subchannel-lock sc)
-                               :timeout wait-timeout)
-                 (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-                   (error 'grpc-call-error
-                          :call-error :grpc-status-cancelled
-                          :status-message "Call cancelled"))
-                 (when (and (/= gen (subchannel-connect-generation sc))
-                            (eq (subchannel-state sc) :transient-failure))
-                   (return-from subchannel-get-connection
-                     (values nil :transient-failure (subchannel-last-error sc))))))
-              ((and deadline (>= (monotonic-time-seconds) deadline))
-               (return-from subchannel-get-connection
-                 (values nil :deadline-exceeded
-                         (make-condition 'grpc-call-error
-                                         :call-error :grpc-status-deadline-exceeded
-                                         :status-message
-                                         "Deadline exceeded waiting for channel connect"))))
-              ((and (eq state :transient-failure)
-                    respect-backoff-p
-                    (< (monotonic-time-seconds) (subchannel-next-retry-time sc)))
-               (return-from subchannel-get-connection
-                 (values nil :transient-failure (subchannel-last-error sc))))
-              (t
-               (setf (subchannel-state sc) :connecting
-                     should-connect t)
-               (return)))))))
-    (when to-close
-      (close-http2-connection to-close :send-goaway-p nil :wait-p nil))
+             (loop
+               (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
+                 (error 'grpc-call-error
+                        :call-error :grpc-status-cancelled
+                        :status-message "Call cancelled"))
+               (let ((stale (%subchannel-retire-stale-conn-locked sc)))
+                 (when stale
+                   (push stale to-close)))
+               (let ((state (subchannel-state sc))
+                     (conn (subchannel-connection sc)))
+                 (cond
+                   ((eq state :shutdown)
+                    (return-from subchannel-get-connection (values nil :shutdown nil)))
+                   ((and conn (http2-connection-accepting-streams-p conn))
+                    (setf (subchannel-state sc) :ready)
+                    (return-from subchannel-get-connection (values conn :ready nil)))
+                   ((eq state :connecting)
+                    ;; Another thread is already dialing this subchannel; wait for it.
+                    (let ((gen (subchannel-connect-generation sc))
+                          (wait-timeout nil))
+                      (when deadline
+                        (let ((rem (- deadline (monotonic-time-seconds))))
+                          (when (<= rem 0.0d0)
+                            (return-from subchannel-get-connection
+                              (values nil :deadline-exceeded
+                                      (make-condition 'grpc-call-error
+                                                      :call-error :grpc-status-deadline-exceeded
+                                                      :status-message
+                                                      "Deadline exceeded waiting for channel connect"))))
+                          (setf wait-timeout (max 0.001d0 rem))))
+                      (condvar-wait (subchannel-connect-cv sc) (subchannel-lock sc)
+                                    :timeout wait-timeout)
+                      (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
+                        (error 'grpc-call-error
+                               :call-error :grpc-status-cancelled
+                               :status-message "Call cancelled"))
+                      (when (and (/= gen (subchannel-connect-generation sc))
+                                 (eq (subchannel-state sc) :transient-failure))
+                        (return-from subchannel-get-connection
+                          (values nil :transient-failure (subchannel-last-error sc))))))
+                   ((and deadline (>= (monotonic-time-seconds) deadline))
+                    (return-from subchannel-get-connection
+                      (values nil :deadline-exceeded
+                              (make-condition 'grpc-call-error
+                                              :call-error :grpc-status-deadline-exceeded
+                                              :status-message
+                                              "Deadline exceeded waiting for channel connect"))))
+                   ((and (eq state :transient-failure)
+                         respect-backoff-p
+                         (< (monotonic-time-seconds) (subchannel-next-retry-time sc)))
+                    (return-from subchannel-get-connection
+                      (values nil :transient-failure (subchannel-last-error sc))))
+                   (t
+                    (setf (subchannel-state sc) :connecting
+                          should-connect t)
+                    (return)))))))
+      (dolist (stale to-close)
+        (ignore-errors (close-http2-connection stale :send-goaway-p nil :wait-p nil))))
     (when should-connect
       (let ((transport nil)
             (new-conn nil)

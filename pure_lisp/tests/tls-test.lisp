@@ -29,8 +29,9 @@
   "Generates an ephemeral CA, server cert (SAN localhost & 127.0.0.1), client
 cert (CN test-client), and untrusted CA + server cert using openssl CLI.
 Returns a plist of PEM strings and cleans up temp files immediately."
-  (let* ((tmp-root (format nil "/tmp/cl-grpc-tls-test-~D-~D"
-                           (get-universal-time) (random 1000000)))
+  (let* ((base-tmp (string-right-trim '(#\/) (namestring (uiop:temporary-directory))))
+         (tmp-root (format nil "~A/cl-grpc-tls-test-~D-~D"
+                           base-tmp (get-universal-time) (random 1000000)))
          (ca-key (format nil "~A/ca.key" tmp-root))
          (ca-crt (format nil "~A/ca.crt" tmp-root))
          (srv-key (format nil "~A/srv.key" tmp-root))

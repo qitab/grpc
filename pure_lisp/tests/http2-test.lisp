@@ -2179,3 +2179,45 @@ and parent-listener detachment cleanly."
         (when channel (cl-grpc:close-channel channel))
         (when server-conn
           (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))))))
+
+(deftest test-rfc7540-protocol-validation-and-server-deadline (http2-suite)
+  "Verify RFC 7540 validation for GOAWAY stream-id, SETTINGS_ENABLE_PUSH,
+PRIORITY self-dependency/length, and clean server DEADLINE_EXCEEDED trailers
+without premature RST_STREAM."
+  (let ((conn (cl-grpc::%make-http2-connection :role :server)))
+    ;; GOAWAY with non-zero stream-id -> connection PROTOCOL_ERROR
+    (assert-condition cl-grpc::http2-protocol-error
+      (cl-grpc::%handle-goaway-frame-buf conn 1 (cl-grpc::make-octet-vector 8) 8))
+    ;; SETTINGS_ENABLE_PUSH > 1 -> connection PROTOCOL_ERROR
+    (let ((bad-settings (cl-grpc::make-octet-vector 6)))
+      (cl-grpc::write-u16-be bad-settings 0 cl-grpc::+h2-setting-enable-push+)
+      (cl-grpc::write-u32-be bad-settings 2 2)
+      (assert-condition cl-grpc::http2-protocol-error
+        (cl-grpc::%handle-settings-frame-buf conn 0 0 bad-settings 6)))
+    ;; PRIORITY with stream-id 0 -> connection PROTOCOL_ERROR
+    (assert-condition cl-grpc::http2-protocol-error
+      (cl-grpc::%handle-priority-frame-buf conn 0 (cl-grpc::make-octet-vector 5) 5))
+    ;; HEADERS+PRIORITY depending on self -> connection PROTOCOL_ERROR
+    (let ((self-dep (cl-grpc::make-octet-vector 5)))
+      (cl-grpc::write-u32-be self-dep 0 3)
+      (assert-condition cl-grpc::http2-protocol-error
+        (cl-grpc::%read-full-header-block-buf
+         conn (logior cl-grpc::+h2-flag-priority+ cl-grpc::+h2-flag-end-headers+)
+         3 self-dep 5))))
+  ;; Server-side %check-deadline must not emit RST_STREAM(CANCEL); handle-server-call
+  ;; delivers grpc-status: 4 (DEADLINE_EXCEEDED) cleanly.
+  (let* ((expired-srv (cl-grpc::make-call
+                       :deadline-time (- (cl-grpc::monotonic-time-seconds) 1.0d0)
+                       :is-server-call t))
+         (caught nil))
+    (handler-case (cl-grpc::%check-deadline expired-srv)
+      (cl-grpc:grpc-call-error (e) (setf caught e)))
+    (assert-true caught)
+    (assert-eql :grpc-status-deadline-exceeded (cl-grpc:call-error caught))
+    (assert-false (cl-grpc::call-status-checked-p expired-srv))
+    ;; Parent call with expired deadline reports DEADLINE_EXCEEDED, not CANCELLED
+    (let ((prop-caught nil))
+      (handler-case (cl-grpc::%check-parent-call-active expired-srv)
+        (cl-grpc:grpc-call-error (e) (setf prop-caught e)))
+      (assert-true prop-caught)
+      (assert-eql :grpc-status-deadline-exceeded (cl-grpc:call-error prop-caught)))))

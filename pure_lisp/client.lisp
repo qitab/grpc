@@ -225,10 +225,13 @@ CANCEL-TOKEN."
          (conn (subchannel-pool-pick-connection pool
                                                 :deadline deadline
                                                 :cancel-token cancel-token)))
-    (bordeaux-threads:with-lock-held ((channel-lock channel))
-      (if (channel-closed-p channel)
-          (setf (channel-connection channel) nil)
-          (setf (channel-connection channel) conn)))
+    (when (eq (channel-load-balancing-policy channel) :pick-first)
+      (bordeaux-threads:with-lock-held ((channel-lock channel))
+        (if (and (not (channel-closed-p channel))
+                 (http2-connection-accepting-streams-p conn))
+            (setf (channel-connection channel) conn)
+            (when (eq (channel-connection channel) conn)
+              (setf (channel-connection channel) nil)))))
     (when (channel-closed-p channel)
       (error 'grpc-call-error
              :call-error :grpc-status-unavailable
@@ -488,21 +491,25 @@ closed before completion, or its deadline has passed."
 
 (defun %check-deadline (call)
   "Signals GRPC-CALL-ERROR (:GRPC-STATUS-DEADLINE-EXCEEDED) if CALL's deadline
-has passed, cancelling the HTTP/2 stream if still open."
+has passed. On client calls, resets the HTTP/2 stream if still open; on server
+calls, leaves stream termination to HANDLE-SERVER-CALL so gRPC status trailers
+are sent cleanly."
   (let ((dl (call-deadline-time call)))
     (when (and dl (>= (monotonic-time-seconds) dl))
-      (let ((conn nil)
-            (stream nil)
-            (stream-gen 0))
-        (bordeaux-threads:with-lock-held ((call-lock call))
-          (setf conn (call-connection call)
-                stream (call-stream call)
-                stream-gen (call-stream-generation call)))
-        (when (and conn stream)
-          (let ((stream-id (%stream-id-if-current stream stream-gen)))
-            (when stream-id
-              (http2-send-rst-stream conn stream-id +h2-error-cancel+)))))
-      (setf (call-status-checked-p call) t)
+      (unless (call-is-server-call call)
+        (let ((conn nil)
+              (stream nil)
+              (stream-gen 0))
+          (bordeaux-threads:with-lock-held ((call-lock call))
+            (setf conn (call-connection call)
+                  stream (call-stream call)
+                  stream-gen (call-stream-generation call)))
+          (when (and conn stream)
+            (multiple-value-bind (stream-id end-sent-p end-recv-p)
+                (%stream-id-if-current stream stream-gen)
+              (when (and stream-id (not (and end-sent-p end-recv-p)))
+                (http2-send-rst-stream conn stream-id +h2-error-cancel+)))))
+        (setf (call-status-checked-p call) t))
       (error 'grpc-call-error
              :call-error :grpc-status-deadline-exceeded
              :status-message "Deadline Exceeded"))))
@@ -746,16 +753,31 @@ trailing metadata, and signals GRPC-CALL-ERROR if status is not :GRPC-STATUS-OK.
     (when (and parent-stream fn)
       (http2-stream-remove-cancel-listener parent-stream fn parent-gen))))
 
-(defun %attach-parent-cancel-listener (call parent-call)
-  "Registers CALL to be cancelled immediately if PARENT-CALL is cancelled or
-disconnected. Signals GRPC-CALL-ERROR (:GRPC-STATUS-CANCELLED) if PARENT-CALL
-is already cancelled."
+(defun %check-parent-call-active (parent-call)
+  "Signals GRPC-CALL-ERROR (:GRPC-STATUS-DEADLINE-EXCEEDED) if PARENT-CALL's
+deadline has expired, or :GRPC-STATUS-CANCELLED if PARENT-CALL was cancelled
+or disconnected."
   (when parent-call
+    (let ((parent-dl (call-deadline-time parent-call)))
+      (when (and parent-dl (>= (monotonic-time-seconds) parent-dl))
+        (error 'grpc-call-error
+               :call-error :grpc-status-deadline-exceeded
+               :status-message "Deadline Exceeded")))
     (when (call-cancelled-p parent-call)
-      (cancel-call call)
       (error 'grpc-call-error
              :call-error :grpc-status-cancelled
-             :status-message "Parent call cancelled"))
+             :status-message "Parent call cancelled"))))
+
+(defun %attach-parent-cancel-listener (call parent-call)
+  "Registers CALL to be cancelled immediately if PARENT-CALL is cancelled or
+disconnected. Signals GRPC-CALL-ERROR (:GRPC-STATUS-DEADLINE-EXCEEDED or
+:GRPC-STATUS-CANCELLED) if PARENT-CALL has already expired or been cancelled."
+  (when parent-call
+    (handler-case
+        (%check-parent-call-active parent-call)
+      (grpc-call-error (e)
+        (cancel-call call)
+        (error e)))
     (let ((parent-stream nil)
           (parent-gen 0))
       (bordeaux-threads:with-lock-held ((call-lock parent-call))
@@ -1001,19 +1023,24 @@ arrive."
   "Binds CALL-VAR to START-FORM and executes BODY. On normal exit CALL-VAR is
 half-closed and cleaned up, which signals GRPC-CALL-ERROR for a non-OK status
 that BODY did not observe. On a non-local exit the call is cancelled."
-  (let ((completed-p (gensym "COMPLETED-P")))
+  (let ((completed-p (gensym "COMPLETED-P"))
+        (closed-p (gensym "CLOSED-P")))
     `(let ((,call-var ,start-form)
            (,completed-p nil))
        (unwind-protect
             (multiple-value-prog1 (progn ,@body)
               (setf ,completed-p t))
          (when ,call-var
-           (cond
-             ((not ,completed-p)
-              (cancel-call ,call-var))
-             (t
-              (client-close ,call-var)
-              (free-call-data ,call-var))))))))
+           (if (not ,completed-p)
+               (cancel-call ,call-var)
+               (let ((,closed-p nil))
+                 (unwind-protect
+                      (progn
+                        (client-close ,call-var)
+                        (setf ,closed-p t))
+                   (if ,closed-p
+                       (free-call-data ,call-var)
+                       (cancel-call ,call-var))))))))))
 
 ;;; Starting Calls (Sync & Async)
 
@@ -1037,15 +1064,8 @@ call, propagating remaining deadline and cancellation from *CURRENT-CALL* when
                   (+ (monotonic-time-seconds) explicit-timeout))
                 nil)))
     ;; Parent propagation enabled.
+    (%check-parent-call-active parent)
     (let ((parent-dl (call-deadline-time parent)))
-      (when (and parent-dl (>= (monotonic-time-seconds) parent-dl))
-        (error 'grpc-call-error
-               :call-error :grpc-status-deadline-exceeded
-               :status-message "Deadline Exceeded"))
-      (when (call-cancelled-p parent)
-        (error 'grpc-call-error
-               :call-error :grpc-status-cancelled
-               :status-message "Parent call cancelled"))
       (cond
         (parent-dl
          (let* ((now (monotonic-time-seconds))
@@ -1088,10 +1108,7 @@ BODY so pre-stream connect, stream-slot, and send-window waits wake immediately.
          (error 'grpc-call-error
                 :call-error :grpc-status-cancelled
                 :status-message "Call cancelled"))
-       (when (and ,parent-var (call-cancelled-p ,parent-var))
-         (error 'grpc-call-error
-                :call-error :grpc-status-cancelled
-                :status-message "Parent call cancelled"))
+       (%check-parent-call-active ,parent-var)
        (when (and ,stream-var ,token-var)
          (let* ((fn (lambda () (%cancel-token-cancel ,token-var)))
                 (,res-var (http2-stream-add-cancel-listener ,stream-var fn ,gen-var)))
@@ -1129,7 +1146,10 @@ same key and rejecting cleartext channels unless explicitly allowed."
           (%merge-metadata-precedence cred-md user-md)
           user-md))))
 
-(defun %start-grpc-call-raw (channel service-method-name client-context &key cancel-token)
+(defun %start-grpc-call-internal (channel service-method-name client-context
+                                  &key cancel-token (has-message-p nil) bytes-to-send)
+  "Opens a client gRPC CALL on CHANNEL. When HAS-MESSAGE-P is true, coalesces
+HEADERS and BYTES-TO-SEND (+ END_STREAM) into a single transport write."
   (multiple-value-bind (timeout deadline-time parent-call)
       (%resolve-call-propagation client-context)
     (let* ((metadata (%merge-call-credentials-metadata
@@ -1153,13 +1173,21 @@ same key and rejecting cleartext channels unless explicitly allowed."
                                                         :deadline deadline-time
                                                         :cancel-token token)))
                    (handler-case
-                       (let* ((stream (http2-open-stream
-                                       conn headers
-                                       :end-stream nil
-                                       :deadline deadline-time
-                                       :grpc-framing-p t
-                                       :max-receive-message-size *max-receive-message-size*
-                                       :cancel-token token))
+                       (let* ((stream (if has-message-p
+                                          (http2-open-stream-with-grpc-message
+                                           conn headers bytes-to-send
+                                           :end-stream t
+                                           :deadline deadline-time
+                                           :max-receive-message-size *max-receive-message-size*
+                                           :compression compression
+                                           :cancel-token token)
+                                          (http2-open-stream
+                                           conn headers
+                                           :end-stream nil
+                                           :deadline deadline-time
+                                           :grpc-framing-p t
+                                           :max-receive-message-size *max-receive-message-size*
+                                           :cancel-token token)))
                               (call (make-call
                                      :channel channel
                                      :connection conn
@@ -1169,6 +1197,7 @@ same key and rejecting cleartext channels unless explicitly allowed."
                                      :deadline-time deadline-time
                                      :compression compression
                                      :context client-context
+                                     :client-stream-closed-p has-message-p
                                      :initial-metadata-sent-p t)))
                          (%attach-parent-cancel-listener call parent-call)
                          (when (and token (%cancel-token-cancelled-p token))
@@ -1178,12 +1207,18 @@ same key and rejecting cleartext channels unless explicitly allowed."
                                   :status-message "Call cancelled"))
                          (return call))
                      (grpc-call-error (e)
-                       ;; The connection may stop accepting streams (GOAWAY, close)
-                       ;; between being chosen and being used; retry UNAVAILABLE once.
+                       ;; Only retry UNAVAILABLE signalled before the stream could be
+                       ;; started on a draining/closed connection, never DEADLINE_EXCEEDED
+                       ;; or local RESOURCE_EXHAUSTED.
                        (when (or (>= attempt 2)
                                  (not (eq (call-error e) :grpc-status-unavailable))
                                  (http2-connection-accepting-streams-p conn))
                          (error e))))))))))
+
+(defun %start-grpc-call-raw (channel service-method-name client-context &key cancel-token)
+  (%start-grpc-call-internal channel service-method-name client-context
+                             :cancel-token cancel-token
+                             :has-message-p nil))
 
 (defun start-grpc-call (channel service-method-name client-context
                         &key (client-streaming-p t) (server-streaming-p t)
@@ -1211,61 +1246,10 @@ any other value, including 0, is a timeout in seconds from now."
                                       client-context &key cancel-token)
   "Opens a gRPC call on CHANNEL and sends its single request message with
 END_STREAM, coalescing HEADERS and DATA into a single transport write."
-  (multiple-value-bind (timeout deadline-time parent-call)
-      (%resolve-call-propagation client-context)
-    (let* ((metadata (%merge-call-credentials-metadata
-                      channel service-method-name client-context))
-           (compression (normalize-compression
-                         (or (and client-context (context-compression client-context))
-                             (channel-compression channel))))
-           (headers (%channel-request-headers channel service-method-name
-                                              timeout metadata compression)))
-      (%with-pre-stream-cancel (token parent-call cancel-token)
-        (loop for attempt from 1
-              do (when (and token (%cancel-token-cancelled-p token))
-                   (error 'grpc-call-error
-                          :call-error :grpc-status-cancelled
-                          :status-message "Call cancelled"))
-                 (when (and deadline-time (>= (monotonic-time-seconds) deadline-time))
-                   (error 'grpc-call-error
-                          :call-error :grpc-status-deadline-exceeded
-                          :status-message "Deadline Exceeded"))
-                 (let ((conn (ensure-channel-connection channel
-                                                        :deadline deadline-time
-                                                        :cancel-token token)))
-                   (handler-case
-                       (let* ((stream (http2-open-stream-with-grpc-message
-                                       conn headers bytes-to-send
-                                       :end-stream t
-                                       :deadline deadline-time
-                                       :max-receive-message-size *max-receive-message-size*
-                                       :compression compression
-                                       :cancel-token token))
-                              (call (make-call :channel channel
-                                               :connection conn
-                                               :stream stream
-                                               :stream-generation (http2-stream-generation stream)
-                                               :method-name service-method-name
-                                               :deadline-time deadline-time
-                                               :compression compression
-                                               :context client-context
-                                               :client-stream-closed-p t
-                                               :initial-metadata-sent-p t)))
-                         (%attach-parent-cancel-listener call parent-call)
-                         (when (and token (%cancel-token-cancelled-p token))
-                           (cancel-call call)
-                           (error 'grpc-call-error
-                                  :call-error :grpc-status-cancelled
-                                  :status-message "Call cancelled"))
-                         (return call))
-                     (grpc-call-error (e)
-                       ;; Only retry UNAVAILABLE signalled before the stream could be
-                       ;; started on a draining/closed connection, never DEADLINE_EXCEEDED
-                       ;; or local RESOURCE_EXHAUSTED.
-                       (when (or (>= attempt 2)
-                                 (not (eq (call-error e) :grpc-status-unavailable))
-                                 (http2-connection-accepting-streams-p conn))
-                         (error e))))))))))
+  (%start-grpc-call-internal channel service-method-name client-context
+                             :cancel-token cancel-token
+                             :has-message-p t
+                             :bytes-to-send bytes-to-send))
 
 (defun finalize-async-call (async-call raw-response call-err)
   "Applies ASYNC-CALL's transform and callback, stores result/error, and wakes waiters."
@@ -1383,16 +1367,13 @@ respecting both explicit and propagated parent deadlines and cancellation."
                      (error 'grpc-call-error
                             :call-error :grpc-status-cancelled
                             :status-message "Call cancelled"))
-                   (when (and parent-call (call-cancelled-p parent-call))
-                     (error 'grpc-call-error
-                            :call-error :grpc-status-cancelled
-                            :status-message "Parent call cancelled"))
                    (let ((remaining (when deadline-time
                                       (- deadline-time (monotonic-time-seconds)))))
                      (when (and remaining (<= remaining 0.0d0))
                        (error 'grpc-call-error
                               :call-error :grpc-status-deadline-exceeded
                               :status-message "Deadline Exceeded"))
+                     (%check-parent-call-active parent-call)
                      (let ((attempt-ctx (if (or (> attempt 1) remaining)
                                             (%context-for-retry-attempt
                                              client-context remaining attempt)

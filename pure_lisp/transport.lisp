@@ -69,12 +69,12 @@ transport is unauthenticated.")
   "Returns T if ADDRESS uses a Unix domain socket scheme (unix: or unix://)."
   (and (stringp address)
        (>= (length address) 5)
-       (string= address "unix:" :end1 5)))
+       (string-equal address "unix:" :end1 5)))
 
 (defun parse-unix-address (address)
   "Extracts the filesystem socket path from a unix: or unix:/// ADDRESS."
   (cond
-    ((and (>= (length address) 7) (string= address "unix://" :end1 7))
+    ((and (>= (length address) 7) (string-equal address "unix://" :end1 7))
      (subseq address 7))
     ((unix-socket-address-p address)
      (subseq address 5))
@@ -175,6 +175,10 @@ preserving order."
         (push entry result)))
     (nreverse result)))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defconstant +tcp-read-buffer-size+ 65536
+    "Size in bytes of the per-transport read buffer."))
+
 ;;; Pure-Lisp SBCL TCP Transport & Listener (non-blocking sockets + poll + wakeup pipe)
 
 #+sbcl
@@ -222,14 +226,6 @@ getaddrinfo (SB-BSD-SOCKETS:GET-HOST-BY-NAME)."
            (unless all
              (error "Failed to resolve host ~S to any IPv4 or IPv6 address" host))
            all)))))
-
-  (defun resolve-ipv4-address (host)
-    "Resolves HOST to a 4-byte IPv4 address vector."
-    (let* ((addrs (resolve-host-addresses host))
-           (v4 (assoc :ipv4 addrs)))
-      (unless v4
-        (error "Host ~S resolved to no IPv4 address" host))
-      (cdr v4)))
 
   (defun %make-wakeup-pipe ()
     "Creates a Unix pipe used to unblock poll(2) cleanly on close.
@@ -282,8 +278,6 @@ passes. Returns :READY, :CLOSED or :TIMEOUT."
                    (return :closed))
                  (when (not (zerop (sb-alien:slot p0 'sb-unix:revents)))
                    (return :ready))))))))))
-
-  (defconstant +tcp-read-buffer-size+ 65536)
 
   (defclass tcp-transport (transport)
     ((socket :initarg :socket :reader tcp-transport-socket)
@@ -645,7 +639,7 @@ IPv4/IPv6 addresses, and unix:/path for Unix domain sockets). Returns a TCP-LIST
       (let* ((cand (if ipv6-p
                        (cons :ipv6 (sb-bsd-sockets:make-inet6-address host))
                        (let ((addrs (resolve-host-addresses host)))
-                         (or (and (string= host "localhost") (assoc :ipv4 addrs))
+                         (or (and (string-equal host "localhost") (assoc :ipv4 addrs))
                              (first addrs)))))
              (family (car cand))
              (ip-vec (cdr cand))
@@ -858,10 +852,9 @@ WAKE-RFD signals closure, or DEADLINE passes. Returns :READY, :CLOSED or :TIMEOU
                  (when (not (zerop (ccl:pref p0 :pollfd.revents)))
                    (return :ready))))))))))
 
-  (defconstant +tcp-read-buffer-size+ 65536
-    "Size in bytes of the per-transport read buffer on CCL.")
-  (defconstant +ccl-io-chunk-size+ 16384
-    "Maximum chunk size in bytes per non-blocking CCL socket read/write.")
+  (eval-when (:compile-toplevel :load-toplevel :execute)
+    (defconstant +ccl-io-chunk-size+ 16384
+      "Maximum chunk size in bytes per non-blocking CCL socket read/write."))
 
   (defclass tcp-transport (transport)
     ((socket :initarg :socket :reader tcp-transport-socket)
@@ -1232,7 +1225,7 @@ BACKLOG using CCL:MAKE-SOCKET."
       (let* ((cand (if ipv6-p
                        (cons :ipv6 host)
                        (let ((addrs (resolve-host-addresses host)))
-                         (or (and (string= host "localhost") (assoc :ipv4 addrs))
+                         (or (and (string-equal host "localhost") (assoc :ipv4 addrs))
                              (first addrs)))))
              (family (if (eq (car cand) :ipv6) :internet6 :internet))
              (local-host (if (stringp (cdr cand))
@@ -1350,7 +1343,7 @@ CCL:ACCEPT-CONNECTION and returns a TCP-TRANSPORT, or NIL if LISTENER is closed.
 
 (defstruct (pipe-endpoint (:constructor %make-pipe-endpoint))
   (lock (bordeaux-threads:make-lock "pipe-lock"))
-  (condvar (bordeaux-threads:make-condition-variable :name "pipe-cv"))
+  (condvar (make-condvar :name "pipe-cv"))
   (chunks nil :type list)
   (chunks-tail nil :type list)
   (chunk-offset 0 :type fixnum)
@@ -1393,7 +1386,7 @@ CCL:ACCEPT-CONNECTION and returns a TCP-TRANSPORT, or NIL if LISTENER is closed.
                     (pipe-endpoint-chunks-tail we) cell)
               (setf (pipe-endpoint-chunks we) cell
                     (pipe-endpoint-chunks-tail we) cell))))
-      (bordeaux-threads:condition-notify (pipe-endpoint-condvar we))))
+      (condvar-notify (pipe-endpoint-condvar we))))
   t)
 
 (defmethod transport-read-exact ((tr pipe-transport) buffer
@@ -1431,19 +1424,17 @@ CCL:ACCEPT-CONNECTION and returns a TCP-TRANSPORT, or NIL if LISTENER is closed.
                   (let ((remaining (- deadline (monotonic-time-seconds))))
                     (unless (plusp remaining)
                       (error 'transport-timeout))
-                    (bordeaux-threads:condition-wait
-                     (pipe-endpoint-condvar re)
-                     (pipe-endpoint-lock re)
-                     :timeout remaining)))
+                    (condvar-wait (pipe-endpoint-condvar re)
+                                  (pipe-endpoint-lock re)
+                                  :timeout remaining)))
                  (t
-                  (bordeaux-threads:condition-wait
-                   (pipe-endpoint-condvar re)
-                   (pipe-endpoint-lock re))))))
+                  (condvar-wait (pipe-endpoint-condvar re)
+                                (pipe-endpoint-lock re))))))
     t))
 
 (defmethod transport-close ((tr pipe-transport))
   (dolist (ep (list (pipe-transport-write-end tr) (pipe-transport-read-end tr)))
     (bordeaux-threads:with-lock-held ((pipe-endpoint-lock ep))
       (setf (pipe-endpoint-closed-p ep) t)
-      (bordeaux-threads:condition-notify (pipe-endpoint-condvar ep))))
+      (condvar-broadcast (pipe-endpoint-condvar ep))))
   t)

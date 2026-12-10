@@ -688,8 +688,9 @@ pushback disabling retry, non-retryable status, and deadline respect."
                      (first (cl-grpc::receive-message call))))
         (cl-grpc:health-shutdown health :close-watchers-p t)
         (assert-false (cl-grpc::receive-message call)))
-      ;; Post-shutdown health-set-status is ignored and stays :NOT-SERVING
+      ;; Post-shutdown health-set-status and health-clear-status are ignored
       (assert-eql :not-serving (cl-grpc:health-set-status health "app.Search" :serving))
+      (assert-false (cl-grpc:health-clear-status health "app.Search"))
       (assert-eql :not-serving (cl-grpc:health-check ch :service "app.Search"))
       (assert-eql :not-serving (cl-grpc:health-check ch))))
   ;; max-watchers validation, RESOURCE_EXHAUSTED enforcement, and cancel-wakeup release
@@ -895,6 +896,20 @@ file_by_filename, multi-request bidi streaming, and NOT_FOUND error responses."
       (assert-true (member "lisp.cl_grpc.unit_testing.Greeter"
                            (cl-grpc:reflection-list-services ch)
                            :test #'string=))))
+  ;; Packed extension_number (proto3 wire type 2) decodes cleanly
+  (let* ((packed-buf (cl-grpc::make-growable-octet-vector 16))
+         (ext-buf (cl-grpc::make-growable-octet-vector 32))
+         (resp-buf (cl-grpc::make-growable-octet-vector 48)))
+    (cl-grpc::%wire-write-varint packed-buf 100)
+    (cl-grpc::%wire-write-varint packed-buf 205)
+    (cl-grpc::%wire-write-string-field ext-buf 1 "example.Msg")
+    (cl-grpc::%wire-write-bytes-field ext-buf 2 (cl-grpc::growable-to-octet-vector packed-buf))
+    (cl-grpc::%wire-write-bytes-field resp-buf 5 (cl-grpc::growable-to-octet-vector ext-buf))
+    (let ((decoded (cl-grpc:decode-reflection-response
+                    (cl-grpc::growable-to-octet-vector resp-buf))))
+      (assert-eql :all-extension-numbers-response (getf decoded :type))
+      (assert-equal "example.Msg" (getf decoded :base-type-name))
+      (assert-equal '(100 205) (getf decoded :extension-numbers))))
   ;; Two services sharing one .proto file both stay present in its FileDescriptorProto
   (let* ((shared-loc #P"shared_multi_service.proto")
          (svc-a (cl-protobufs.implementation:make-service-descriptor

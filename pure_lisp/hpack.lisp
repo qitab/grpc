@@ -537,7 +537,8 @@ fill-pointer to 0) using HPACK context CTX. Returns BUF."
            (hpack-encode-integer buf idx 7 #x80))
           ((and use-dynamic-table
                 (plusp (hpack-context-max-size ctx))
-                (hpack-should-index-p name))
+                (hpack-should-index-p name)
+                (<= (hpack-entry-size name value) (hpack-context-max-size ctx)))
            ;; Literal Header Field with Incremental Indexing (01xxxxxx)
            (if idx
                (hpack-encode-integer buf idx 6 #x40)

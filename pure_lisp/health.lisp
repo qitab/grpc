@@ -143,9 +143,12 @@ been called, updates are ignored and :NOT-SERVING is returned."
 
 (defun health-clear-status (health-service service)
   "Removes SERVICE from HEALTH-SERVICE and wakes any active Watch streams
-(which will observe :SERVICE-UNKNOWN)."
+(which will observe :SERVICE-UNKNOWN). Once HEALTH-SHUTDOWN has been called,
+clears are ignored and NIL is returned."
   (declare (type health-service health-service) (type string service))
   (bordeaux-threads:with-lock-held ((health-service-lock health-service))
+    (when (health-service-shutdown-p health-service)
+      (return-from health-clear-status nil))
     (remhash service (health-service-statuses health-service))
     (incf (health-service-version health-service))
     (condvar-broadcast (health-service-condvar health-service)))
@@ -268,7 +271,10 @@ are noticed promptly without busy-spinning."
                      (progn
                        (send-message call (encode-health-check-response status-to-send))
                        (setf last-status status-to-send))
-                   (grpc-call-error ()
+                   (grpc-call-error (e)
+                     (when (or (eq (call-error e) :grpc-status-deadline-exceeded)
+                               (not (%health-call-disconnected-p call)))
+                       (error e))
                      (return nil))))
                (when stop-p
                  (return nil)))))
@@ -291,7 +297,6 @@ are noticed promptly without busy-spinning."
    (make-method-details
     :name "/grpc.health.v1.Health/Watch"
     :deserializer #'decode-health-check-request
-    :serializer #'encode-health-check-response
     :output-streaming-p t
     :server-stream t
     :action (lambda (service call)

@@ -208,20 +208,24 @@ jobs:
 
       - name: Load and run pure-Lisp tests
         run: |
+          set -o pipefail
           export PATH="$PATH:$GITHUB_WORKSPACE/quicklisp/local-projects/cl-protobufs/protoc/"
-          rm -f pure-lisp-report
+          rm -f pure-lisp-report pure-lisp-tls-report
           if [ "${{ matrix.lisp }}" = "ccl" ]; then
-            ./ccl/lx86cl64 --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(ql:quickload :cffi)' --eval '(asdf:load-system :grpc/pure-lisp)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp)' --eval '(asdf:test-system :grpc/pure-lisp-tls)' >> pure-lisp-report
+            ./ccl/lx86cl64 --batch --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(asdf:load-system :grpc/pure-lisp)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp)' --eval '(ccl:quit 0)' | tee pure-lisp-report
+            ./ccl/lx86cl64 --batch --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(ql:quickload :cffi)' --eval '(asdf:load-system :grpc/pure-lisp-tls)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp-tls)' --eval '(ccl:quit 0)' | tee pure-lisp-tls-report
           else
-            sbcl --noinform --non-interactive --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(ql:quickload :cffi)' --eval '(asdf:load-system :grpc/pure-lisp)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp)' --eval '(asdf:test-system :grpc/pure-lisp-tls)' >> pure-lisp-report
+            sbcl --noinform --non-interactive --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(asdf:load-system :grpc/pure-lisp)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp)' | tee pure-lisp-report
+            sbcl --noinform --non-interactive --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(ql:quickload :cffi)' --eval '(asdf:load-system :grpc/pure-lisp-tls)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp-tls)' | tee pure-lisp-tls-report
           fi
-          test -f pure-lisp-report
-          cat pure-lisp-report
-          if grep -q "not ok" pure-lisp-report; then
-            echo "Test failure detected in pure-lisp-report!"
-            exit 1
-          fi
-          grep -q "ok" pure-lisp-report
+          for f in pure-lisp-report pure-lisp-tls-report; do
+            test -f "$f"
+            if grep -q "not ok" "$f"; then
+              echo "Test failure detected in $f!"
+              exit 1
+            fi
+            grep -q "ok" "$f"
+          done
 
       - name: Run example client/server integration tests
         if: matrix.lisp == 'sbcl'

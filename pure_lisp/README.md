@@ -7,6 +7,10 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
 ```lisp
 (asdf:load-system :grpc/pure-lisp)
 (asdf:test-system :grpc/pure-lisp)
+
+;; Optional OpenSSL/CFFI TLS 1.2+ / ALPN h2 backend:
+(asdf:load-system :grpc/pure-lisp-tls)
+(asdf:test-system :grpc/pure-lisp-tls)
 ```
 
 ## Features
@@ -56,10 +60,10 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
   - ASCII and binary (`-bin` Base64) request/response/trailing metadata.
   - Per-RPC deadlines (`grpc-timeout`), explicit cancellation (`cancel-call`, `call-cancelled-p`), automatic `*current-call*` remaining-deadline and cancellation propagation (`*propagate-context*`, `make-context :propagate`), percent-encoded `grpc-message` status details across all 17 gRPC status codes, and pure-Lisp `google.rpc.Status` rich error details (`grpc-status-details-bin`, `encode-status-details`, `decode-status-details`, `call-error-status-details`, integrated with `grpc-server-abort` and `grpc-call-error`).
   - Client and server unary & streaming interceptor chains (`:interceptors` on `make-channel`, `run-grpc-server`, `run-grpc-proto-server`; `make-client-interceptor`, `make-server-interceptor`, `context-with-metadata`, `context-metadata-value`).
-  - Per-RPC credentials (`:call-credentials` on `make-channel` and `make-context`, `make-bearer-token-credentials`, `compose-call-credentials`).
-  - Configurable service-config style unary client retry policy (`:retry-policy` / `make-retry-policy`) with jittered exponential backoff, deadline enforcement, `grpc-previous-rpc-attempts`, and `grpc-retry-pushback-ms` handling.
-  - Pure-Lisp standard gRPC Health Checking (`grpc.health.v1.Health`: `Check`, `List`, and condvar-backed streaming `Watch` via `make-health-service`, `health-set-status`, `health-clear-status`, `health-service-methods`, `health-check`).
-  - Pure-Lisp standard gRPC Server Reflection (`grpc.reflection.v1.ServerReflection` and `v1alpha`: bidi-streaming `ServerReflectionInfo` backed by `cl-protobufs` descriptors via `make-reflection-service`, `reflection-service-methods`, `reflection-list-services`, `reflection-file-containing-symbol`, `reflection-file-by-filename`).
+  - Per-RPC credentials (`:call-credentials` on `make-channel` and `make-context`, `make-bearer-token-credentials`, `compose-call-credentials`). Fail closed on plaintext channels by default unless using a secure transport (`make-ssl-channel`, `:scheme "https"`, `:transport-secure-p t`) or opting in via `:allow-insecure-credentials t`.
+  - Configurable service-config style unary client retry policy (`:retry-policy` / `make-retry-policy`) with jittered exponential backoff, deadline enforcement, `grpc-previous-rpc-attempts`, and `grpc-retry-pushback-ms` handling (capped at `max-backoff` with interruptible wait).
+  - Pure-Lisp standard gRPC Health Checking (`grpc.health.v1.Health`: `Check`, `List`, and condvar-backed streaming `Watch` with configurable `:max-watchers` (default `8`, `NIL` for unlimited) via `make-health-service`, `health-set-status`, `health-get-status`, `health-clear-status`, `health-shutdown`, `health-service-methods`, `health-check`).
+  - Pure-Lisp standard gRPC Server Reflection (`grpc.reflection.v1.ServerReflection` and `v1alpha`: bidi-streaming `ServerReflectionInfo` backed by `cl-protobufs` descriptors via `make-reflection-service`, `reflection-register-service`, `reflection-service-methods`, `reflection-list-services`, `reflection-file-containing-symbol`, `reflection-file-by-filename`). Exports no application services by default (`:services nil`); pass an explicit `:services (...)` list or `:services :all`.
   - Multi-threaded worker pool server (`run-grpc-server`, `run-grpc-proto-server`, `dispatch-requests`).
   - Coexists in the same image with the C-core `#:grpc` package via `#:cl-grpc` and `with-cl-protobufs-rpc` / `install-cl-protobufs-hooks`.
 
@@ -72,7 +76,7 @@ The exported names, argument lists, conditions (`grpc-call-error`, `proto-call-e
   `ipv4:h1:p1,h2:p2`, `ipv6:[::1]:p1,[::1]:p2`, `unix:/path`, `unix:///path`,
   and custom schemes registered with `register-resolver` are supported. Host
   names resolve both IPv6 and IPv4 addresses via `getaddrinfo` with automatic
-  connect fallback.A host without a port is not accepted.
+  connect fallback. A host without a port is not accepted.
 - **Both libraries in one image.** The C-core `#:grpc` package sets the `cl-protobufs` RPC hooks when it loads, so it owns the global hooks whenever it is present. Wrap client code that calls generated stubs on a `cl-grpc` channel in `with-cl-protobufs-rpc`. `cl-grpc` rebinds the hooks itself on the threads it creates (server handlers and asynchronous callbacks), so stubs called there reach `cl-grpc` without further wrapping.
 - **Initial metadata is sent with the first response message** (or folded into a Trailers-Only response), not before the handler runs, so that a handler can still call `send-initial-metadata` with its own metadata.
 - **Handler errors.** An error other than `grpc-server-abort` no longer escapes the handler thread: the client gets `INTERNAL` with a generic message and the condition is passed to `*on-handler-error*`. A `grpc-call-error` (for example from an oversized request, or from a nested call) is forwarded with its own status.
@@ -93,6 +97,7 @@ Set these globally (`setf`): most are read on threads `cl-grpc` creates, which d
 - `*propagate-context*` (`T`): automatically propagates remaining deadline and cancellation from `*current-call*` to downstream client calls unless overridden via `(make-context :propagate nil)`.
 - `*on-handler-error*`: function of `(condition method-name)` called for unhandled handler errors; by default writes a line to `*error-output*`.
 - `*default-thread-pool-size*`: default size of server and client worker pools.
+- `*subchannel-initial-backoff*` (1.0 s), `*subchannel-max-backoff*` (120.0 s), `*subchannel-backoff-multiplier*` (1.6), and `*subchannel-backoff-jitter*` (0.2): default reconnect backoff parameters for subchannels.
 
 ## Package Layout
 
@@ -112,16 +117,20 @@ Set these globally (`setf`): most are read on threads `cl-grpc` creates, which d
 - `protobuf-integration.lisp` — `cl-protobufs` RPC stub integration
 - `health.lisp` — standard `grpc.health.v1.Health` service (`Check`, `Watch`, `List`)
 - `reflection.lisp` — standard `grpc.reflection.v1` / `v1alpha` Server Reflection service
+- `tls.lisp` — optional OpenSSL/CFFI TLS 1.2+ / ALPN `h2` backend (`:grpc/pure-lisp-tls`)
 
 
 ## Test Suite (`tests/`)
 
 - `hpack-test` — RFC 7541 Appendix C.1/C.2/C.4 vectors, all-256-byte Huffman codec, EOS/padding rejection, dynamic table eviction & resize
 - `http2-test` — UTF-8, Base64, percent-encoding, timeouts, incremental gRPC framing, `PING`, `HEADERS`+`CONTINUATION`, flow control and receive-side backpressure, invalid preface, `RST_STREAM`/`HTTP` status mapping, status after response headers, `PADDED`/`PRIORITY` frames, `GOAWAY` reconnect with calls in flight, oversized header lists, `SETTINGS_HEADER_TABLE_SIZE=0`, `WINDOW_UPDATE` overflow, mid-stream disconnect, size limits & compression errors, pure-Lisp `gzip` codec + end-to-end gRPC gzip + zip-bomb protection, and Unix domain socket gRPC
+- `resolver-test` — pluggable target resolver registry, `dns:///` dual-stack resolution, multi-endpoint `ipv4:`/`ipv6:`, subchannel connectivity state machine, jittered backoff, and `:pick-first` / `:round-robin` load balancing
+- `tls-hook-test` — pluggable TLS transport and server-credentials hooks (`*ssl-transport-factory*`, `*ssl-server-credentials-factory*`, `server-credentials-authorize-call`) with zero CFFI deps
+- `tls-test` — end-to-end OpenSSL TLS 1.2+ / ALPN `h2`, hostname/IP SAN verification, mTLS client auth, and peer authorization (`:grpc/pure-lisp-tls-tests`)
 - `unit-test` — `thread-pool` concurrency/drain/shutdown, `resolve-server-thread-pool`, `parse-host-port`, all 17 status codes, `get-qualified-method-name`, `:timeout nil`, and `proto-call-error` misuse guards
 - `ecosystem-test` — client & server unary/streaming interceptors, per-RPC `CallCredentials` & bearer tokens, gRFC A6 retry policy (`grpc-previous-rpc-attempts`, `grpc-retry-pushback-ms`, deadline respect), `google.rpc.Status` rich error details (`grpc-status-details-bin`), `grpc.health.v1.Health` (`Check`/`List`/`Watch` condvar updates), and `grpc.reflection.v1`/`v1alpha` Server Reflection
 - `integration-test` — pure-Lisp TCP client↔server across all 4 RPC modes, ASCII/`-bin` metadata, NUL bytes, 150 KiB flow control, Unicode aborts, `UNIMPLEMENTED`, and 12 concurrent multiplexed async calls
 - `cl-protobuf-integration-test` — generated `cl-protobufs` stubs across all 4 RPC modes (one-shot & incremental, with and without `stream-close`), NUL bytes across all modes, `DEADLINE_EXCEEDED`, handler crash recovery, custom server initial/trailing metadata, `:num-acceptors 10`, and concurrent/chained async calls
-- `core-interop-test` — same-image coexistence and bidirectional wire interop between pure-Lisp `#:cl-grpc` and C-core `#:grpc`
-- `benchmark` — compares `#:cl-grpc` with C-core `#:grpc` in one image over loopback TCP
+- `core-interop-test` — standalone same-image coexistence and bidirectional wire interop between pure-Lisp `#:cl-grpc` and C-core `#:grpc` (requires both `:grpc` and `:grpc/pure-lisp`)
+- `benchmark` — standalone benchmark comparing `#:cl-grpc` with C-core `#:grpc` in one image over loopback TCP
 

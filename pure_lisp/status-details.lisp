@@ -163,6 +163,24 @@
                     (error "Unsupported protobuf wire type ~D" wire-type))))))
     (nreverse fields)))
 
+(defun %wire-varint-to-int64 (u)
+  "Sign-extends an unsigned 64-bit protobuf varint U into a signed int64."
+  (if (>= u #x8000000000000000)
+      (- u #x10000000000000000)
+      u))
+
+(defun %wire-read-packed-varints (octets)
+  "Decodes a packed repeated varint byte vector into a list of integers."
+  (let* ((vec (ensure-octet-vector octets))
+         (pos 0)
+         (end (length vec))
+         (out nil))
+    (loop while (< pos end)
+          do (multiple-value-bind (val next) (%wire-read-varint vec pos end)
+               (push val out)
+               (setf pos next)))
+    (nreverse out)))
+
 ;;; google.rpc.Status & google.protobuf.Any (grpc-status-details-bin)
 
 (defstruct (status-details (:constructor %make-status-details))
