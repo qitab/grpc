@@ -23,6 +23,8 @@
 (defparameter *empty-octet-vector* (make-octet-vector 0)
   "Shared read-only empty octet vector for zero-length outgoing frames.")
 
+(declaim (inline ensure-octet-vector))
+
 (defun ensure-octet-vector (bytes)
   "Returns BYTES as a simple (unsigned-byte 8) vector."
   (if (typep bytes 'octet-vector)
@@ -60,8 +62,19 @@ hitting CALL-ARGUMENTS-LIMIT."
 
 (defun append-octets (buf octets &key (start 0) (end (length octets)))
   "Appends OCTETS[START..END) to growable octet vector BUF."
-  (loop for i from start below end
-        do (vector-push-extend (aref octets i) buf))
+  (declare (type fixnum start end))
+  (let ((add (- end start)))
+    (declare (type fixnum add))
+    (when (plusp add)
+      (let* ((old-len (fill-pointer buf))
+             (new-len (+ old-len add))
+             (cap (array-dimension buf 0)))
+        (declare (type fixnum old-len new-len cap))
+        (when (> new-len cap)
+          (adjust-array buf (max new-len (ash cap 1))))
+        (setf (fill-pointer buf) new-len)
+        (replace buf octets :start1 old-len :end1 new-len
+                            :start2 start :end2 end))))
   buf)
 
 ;;; Big-Endian Integer Helpers
@@ -136,95 +149,116 @@ hitting CALL-ARGUMENTS-LIMIT."
   (let ((len (length string))
         (out-len 0))
     (declare (type fixnum len out-len))
-    (dotimes (i len out-len)
+    (dotimes (i len)
       (let ((code (char-code (char string i))))
         (declare (type fixnum code))
         (incf out-len (cond ((< code #x80) 1)
                             ((< code #x800) 2)
                             ((< code #x10000) 3)
-                            (t 4)))))))
+                            (t 4)))))
+    out-len))
 
 (defun string-to-utf8 (string)
   "Encodes STRING to a UTF-8 octet-vector."
   (declare (type string string))
   (let* ((len (length string))
-         (out-len (utf8-byte-length string)))
-    (let ((out (make-octet-vector out-len))
-          (pos 0))
-      (dotimes (i len)
-        (let ((code (char-code (char string i))))
-          (cond
-            ((< code #x80)
-             (setf (aref out pos) code)
-             (incf pos))
-            ((< code #x800)
-             (setf (aref out pos) (logior #xC0 (ash code -6))
-                   (aref out (+ pos 1)) (logior #x80 (logand code #x3F)))
-             (incf pos 2))
-            ((< code #x10000)
-             (setf (aref out pos) (logior #xE0 (ash code -12))
-                   (aref out (+ pos 1)) (logior #x80 (logand (ash code -6) #x3F))
-                   (aref out (+ pos 2)) (logior #x80 (logand code #x3F)))
-             (incf pos 3))
-            (t
-             (setf (aref out pos) (logior #xF0 (ash code -18))
-                   (aref out (+ pos 1)) (logior #x80 (logand (ash code -12) #x3F))
-                   (aref out (+ pos 2)) (logior #x80 (logand (ash code -6) #x3F))
-                   (aref out (+ pos 3)) (logior #x80 (logand code #x3F)))
-             (incf pos 4)))))
-      out)))
+         (out-len (utf8-byte-length string))
+         (out (make-octet-vector out-len)))
+    (declare (type fixnum len out-len)
+             (type octet-vector out))
+    (if (= out-len len)
+        (dotimes (i len)
+          (setf (aref out i) (char-code (char string i))))
+        (let ((pos 0))
+          (declare (type fixnum pos))
+          (dotimes (i len)
+            (let ((code (char-code (char string i))))
+              (declare (type fixnum code))
+              (cond
+                ((< code #x80)
+                 (setf (aref out pos) code)
+                 (incf pos))
+                ((< code #x800)
+                 (setf (aref out pos) (logior #xC0 (ash code -6))
+                       (aref out (+ pos 1)) (logior #x80 (logand code #x3F)))
+                 (incf pos 2))
+                ((< code #x10000)
+                 (setf (aref out pos) (logior #xE0 (ash code -12))
+                       (aref out (+ pos 1)) (logior #x80 (logand (ash code -6) #x3F))
+                       (aref out (+ pos 2)) (logior #x80 (logand code #x3F)))
+                 (incf pos 3))
+                (t
+                 (setf (aref out pos) (logior #xF0 (ash code -18))
+                       (aref out (+ pos 1)) (logior #x80 (logand (ash code -12) #x3F))
+                       (aref out (+ pos 2)) (logior #x80 (logand (ash code -6) #x3F))
+                       (aref out (+ pos 3)) (logior #x80 (logand code #x3F)))
+                 (incf pos 4)))))))
+    out))
 
+(declaim (inline %utf8-continuation-p))
 (defun %utf8-continuation-p (octet)
+  (declare (type octet octet))
   (= (logand octet #xC0) #x80))
 
 (defun utf8-to-string (octets &key (start 0) (end (length octets)))
   "Decodes UTF-8 OCTETS[START..END) into a Common Lisp string. Malformed input
 (stray or missing continuation bytes, overlong forms, surrogates, code points
 beyond CHAR-CODE-LIMIT) decodes to #\\? rather than to another character."
-  (let ((out (make-array (- end start)
-                         :element-type 'character
-                         :adjustable t
-                         :fill-pointer 0))
-        (i start))
+  (declare (type fixnum start end))
+  (let* ((vec (ensure-octet-vector octets))
+         (max-chars (- end start))
+         (out (make-string max-chars))
+         (out-pos 0)
+         (i start))
+    (declare (type octet-vector vec)
+             (type simple-string out)
+             (type fixnum max-chars out-pos i))
     (flet ((emit (code-point min-code-point length)
-             (vector-push-extend
-              (if (and (>= code-point min-code-point)
-                       (<= code-point #x10FFFF)
-                       (< code-point char-code-limit)
-                       (not (<= #xD800 code-point #xDFFF)))
-                  (or (code-char code-point) #\?)
-                  #\?)
-              out)
+             (declare (type fixnum code-point min-code-point length))
+             (setf (schar out out-pos)
+                   (if (and (>= code-point min-code-point)
+                            (<= code-point #x10FFFF)
+                            (< code-point char-code-limit)
+                            (not (<= #xD800 code-point #xDFFF)))
+                       (or (code-char code-point) #\?)
+                       #\?))
+             (incf out-pos)
              (incf i length))
            (continuation-p (offset)
+             (declare (type fixnum offset))
              (and (< (+ i offset) end)
-                  (%utf8-continuation-p (aref octets (+ i offset))))))
+                  (%utf8-continuation-p (aref vec (+ i offset))))))
       (loop while (< i end)
-            do (let ((b0 (aref octets i)))
+            do (let ((b0 (aref vec i)))
+                 (declare (type octet b0))
                  (cond
                    ((< b0 #x80)
-                    (vector-push-extend (code-char b0) out)
+                    (setf (schar out out-pos) (code-char b0))
+                    (incf out-pos)
                     (incf i))
                    ((and (= (logand b0 #xE0) #xC0) (continuation-p 1))
                     (emit (logior (ash (logand b0 #x1F) 6)
-                                  (logand (aref octets (+ i 1)) #x3F))
+                                  (logand (aref vec (+ i 1)) #x3F))
                           #x80 2))
                    ((and (= (logand b0 #xF0) #xE0) (continuation-p 1) (continuation-p 2))
                     (emit (logior (ash (logand b0 #x0F) 12)
-                                  (ash (logand (aref octets (+ i 1)) #x3F) 6)
-                                  (logand (aref octets (+ i 2)) #x3F))
+                                  (ash (logand (aref vec (+ i 1)) #x3F) 6)
+                                  (logand (aref vec (+ i 2)) #x3F))
                           #x800 3))
                    ((and (= (logand b0 #xF8) #xF0)
                          (continuation-p 1) (continuation-p 2) (continuation-p 3))
                     (emit (logior (ash (logand b0 #x07) 18)
-                                  (ash (logand (aref octets (+ i 1)) #x3F) 12)
-                                  (ash (logand (aref octets (+ i 2)) #x3F) 6)
-                                  (logand (aref octets (+ i 3)) #x3F))
+                                  (ash (logand (aref vec (+ i 1)) #x3F) 12)
+                                  (ash (logand (aref vec (+ i 2)) #x3F) 6)
+                                  (logand (aref vec (+ i 3)) #x3F))
                           #x10000 4))
                    (t
-                    (vector-push-extend #\? out)
+                    (setf (schar out out-pos) #\?)
+                    (incf out-pos)
                     (incf i))))))
-    (coerce out 'simple-string)))
+    (if (= out-pos max-chars)
+        out
+        (subseq out 0 out-pos))))
 
 ;;; Pure-Lisp RFC 4648 Base64 Encoding / Decoding (for gRPC -bin metadata)
 
@@ -242,31 +276,45 @@ beyond CHAR-CODE-LIMIT) decodes to #\\? rather than to another character."
 binary metadata values omit '=' padding by default (PAD nil)."
   (let* ((vec (ensure-octet-vector octets))
          (len (length vec))
-         (out (make-array (* 4 (ceiling len 3))
-                          :element-type 'character
-                          :adjustable t
-                          :fill-pointer 0)))
-    (loop for i from 0 below len by 3
+         (rem (mod len 3))
+         (out-len (if pad
+                      (* 4 (ceiling len 3))
+                      (+ (* 4 (floor len 3))
+                         (ecase rem (0 0) (1 2) (2 3)))))
+         (table *base64-encode-table*)
+         (out (make-string out-len))
+         (pos 0))
+    (declare (type octet-vector vec)
+             (type simple-string table out)
+             (type fixnum len rem out-len pos))
+    (loop for i of-type fixnum from 0 below len by 3
           do (let* ((b0 (aref vec i))
                     (has1 (< (+ i 1) len))
                     (has2 (< (+ i 2) len))
                     (b1 (if has1 (aref vec (+ i 1)) 0))
                     (b2 (if has2 (aref vec (+ i 2)) 0))
                     (n (logior (ash b0 16) (ash b1 8) b2)))
-               (vector-push-extend (char *base64-encode-table* (ldb (byte 6 18) n)) out)
-               (vector-push-extend (char *base64-encode-table* (ldb (byte 6 12) n)) out)
+               (declare (type fixnum b0 b1 b2 n))
+               (setf (schar out pos) (schar table (ldb (byte 6 18) n))
+                     (schar out (+ pos 1)) (schar table (ldb (byte 6 12) n)))
+               (incf pos 2)
                (cond
                  (has2
-                  (vector-push-extend (char *base64-encode-table* (ldb (byte 6 6) n)) out)
-                  (vector-push-extend (char *base64-encode-table* (ldb (byte 6 0) n)) out))
+                  (setf (schar out pos) (schar table (ldb (byte 6 6) n))
+                        (schar out (+ pos 1)) (schar table (ldb (byte 6 0) n)))
+                  (incf pos 2))
                  (has1
-                  (vector-push-extend (char *base64-encode-table* (ldb (byte 6 6) n)) out)
-                  (when pad (vector-push-extend #\= out)))
+                  (setf (schar out pos) (schar table (ldb (byte 6 6) n)))
+                  (incf pos)
+                  (when pad
+                    (setf (schar out pos) #\=)
+                    (incf pos)))
                  (t
                   (when pad
-                    (vector-push-extend #\= out)
-                    (vector-push-extend #\= out))))))
-    (coerce out 'simple-string)))
+                    (setf (schar out pos) #\=
+                          (schar out (+ pos 1)) #\=)
+                    (incf pos 2))))))
+    out))
 
 (defun base64-decode (string)
   "Decodes a padded or unpadded RFC 4648 Base64 STRING into an octet-vector.
@@ -315,20 +363,42 @@ and on non-zero trailing pad bits."
 (defun grpc-percent-encode (string)
   "Percent-encodes STRING per the gRPC over HTTP/2 spec for grpc-message:
 bytes outside [0x20, 0x7E] and '%' (0x25) are encoded as %XX."
+  (declare (type string string))
+  (let ((len (length string))
+        (needs-encode-p nil))
+    (declare (type fixnum len))
+    (dotimes (i len)
+      (let ((code (char-code (char string i))))
+        (declare (type fixnum code))
+        (unless (and (>= code #x20) (<= code #x7E) (/= code #x25))
+          (setf needs-encode-p t)
+          (return))))
+    (unless needs-encode-p
+      (return-from grpc-percent-encode string)))
   (let* ((octets (string-to-utf8 string))
-         (out (make-array (length octets)
-                          :element-type 'character
-                          :adjustable t
-                          :fill-pointer 0)))
-    (dotimes (i (length octets))
+         (olen (length octets))
+         (extra 0))
+    (declare (type octet-vector octets) (type fixnum olen extra))
+    (dotimes (i olen)
       (let ((b (aref octets i)))
-        (if (and (>= b #x20) (<= b #x7E) (/= b #x25))
-            (vector-push-extend (code-char b) out)
-            (progn
-              (vector-push-extend #\% out)
-              (vector-push-extend (char *hex-digits* (ash b -4)) out)
-              (vector-push-extend (char *hex-digits* (logand b #x0F)) out)))))
-    (coerce out 'simple-string)))
+        (unless (and (>= b #x20) (<= b #x7E) (/= b #x25))
+          (incf extra 2))))
+    (let ((out (make-string (+ olen extra)))
+          (hex *hex-digits*)
+          (pos 0))
+      (declare (type simple-string out hex) (type fixnum pos))
+      (dotimes (i olen)
+        (let ((b (aref octets i)))
+          (if (and (>= b #x20) (<= b #x7E) (/= b #x25))
+              (progn
+                (setf (schar out pos) (code-char b))
+                (incf pos))
+              (progn
+                (setf (schar out pos) #\%
+                      (schar out (+ pos 1)) (schar hex (ash b -4))
+                      (schar out (+ pos 2)) (schar hex (logand b #x0F)))
+                (incf pos 3)))))
+      out)))
 
 (defun hex-digit-value (ch)
   (cond
@@ -339,9 +409,13 @@ bytes outside [0x20, 0x7E] and '%' (0x25) are encoded as %XX."
 
 (defun grpc-percent-decode (string)
   "Percent-decodes a gRPC grpc-message header STRING."
+  (declare (type string string))
+  (unless (position #\% string)
+    (return-from grpc-percent-decode string))
   (let* ((len (length string))
          (buf (make-growable-octet-vector len))
          (i 0))
+    (declare (type fixnum len i))
     (loop while (< i len)
           do (let ((ch (char string i)))
                (if (and (char= ch #\%) (< (+ i 2) len))
@@ -386,9 +460,12 @@ bytes outside [0x20, 0x7E] and '%' (0x25) are encoded as %XX."
 (defun parse-grpc-timeout (string)
   "Parses a gRPC grpc-timeout header STRING (1 to 8 ASCII digits followed by a
 unit) into a double-float duration in seconds, or NIL if malformed."
+  (declare (type string string))
   (let ((len (length string)))
+    (declare (type fixnum len))
     (when (and (<= 2 len 9)
-               (every #'digit-char-p (subseq string 0 (1- len))))
+               (loop for i of-type fixnum from 0 below (1- len)
+                     always (digit-char-p (char string i))))
       (let ((value (parse-integer string :end (1- len)))
             (multiplier (case (char string (1- len))
                           (#\H 3600.0d0)
@@ -628,7 +705,16 @@ detail entries, or raw google.rpc.Status protobuf bytes)."
 (define-condition http2-stream-error (http2-error)
   ((stream-id :initarg :stream-id
               :initform 0
-              :reader http2-stream-error-id)))
+              :reader http2-stream-error-id))
+  (:report (lambda (condition stream)
+             (if (plusp (http2-stream-error-id condition))
+                 (format stream "HTTP/2 stream ~D error (code ~D): ~A"
+                         (http2-stream-error-id condition)
+                         (http2-error-code condition)
+                         (http2-error-message condition))
+                 (format stream "HTTP/2 stream error (code ~D): ~A"
+                         (http2-error-code condition)
+                         (http2-error-message condition))))))
 
 ;;; Shared Context & Method Details
 

@@ -510,6 +510,11 @@ and payload keys (:FILE-DESCRIPTOR-PROTOS, :SERVICES, :BASE-TYPE-NAME,
   ;; Map qualified symbol name -> filename
   (symbol-to-file (make-hash-table :test #'equal) :type hash-table))
 
+(defmethod print-object ((svc reflection-service) stream)
+  (print-unreadable-object (svc stream :type t :identity t)
+    (format stream "~D service~:P"
+            (hash-table-count (reflection-service-services svc)))))
+
 (defun %file-basename (filename)
   (let ((slash (position #\/ filename :from-end t)))
     (if slash (subseq filename (1+ slash)) filename)))
@@ -701,43 +706,37 @@ grpc.reflection.v1alpha.ServerReflection backed by REFLECTION-SERVICE."
       (error 'grpc-call-error
              :call-error :grpc-status-internal
              :status-message "Reflection server returned no response"))
-    (decode-reflection-response (concatenate-byte-vectors (first responses)))))
+    (let ((resp (decode-reflection-response
+                 (concatenate-byte-vectors (first responses)))))
+      (when (eq (getf resp :type) :error-response)
+        (error 'grpc-call-error
+               :call-error (getf resp :error-code)
+               :status-message (getf resp :error-message)))
+      resp)))
 
 (defun reflection-list-services (channel &key context (version :v1))
   "Queries Server Reflection on CHANNEL and returns the list of registered service names."
-  (let ((resp (%reflection-round-trip
-               channel
-               (encode-reflection-request :list-services "")
-               :context context
-               :version version)))
-    (when (eq (getf resp :type) :error-response)
-      (error 'grpc-call-error
-             :call-error (getf resp :error-code)
-             :status-message (getf resp :error-message)))
-    (getf resp :services)))
+  (getf (%reflection-round-trip
+         channel
+         (encode-reflection-request :list-services "")
+         :context context
+         :version version)
+        :services))
 
 (defun reflection-file-containing-symbol (channel symbol &key context (version :v1))
   "Queries Server Reflection on CHANNEL for the FileDescriptorProto(s) declaring SYMBOL."
-  (let ((resp (%reflection-round-trip
-               channel
-               (encode-reflection-request :file-containing-symbol symbol)
-               :context context
-               :version version)))
-    (when (eq (getf resp :type) :error-response)
-      (error 'grpc-call-error
-             :call-error (getf resp :error-code)
-             :status-message (getf resp :error-message)))
-    (getf resp :file-descriptor-protos)))
+  (getf (%reflection-round-trip
+         channel
+         (encode-reflection-request :file-containing-symbol symbol)
+         :context context
+         :version version)
+        :file-descriptor-protos))
 
 (defun reflection-file-by-filename (channel filename &key context (version :v1))
   "Queries Server Reflection on CHANNEL for the FileDescriptorProto(s) matching FILENAME."
-  (let ((resp (%reflection-round-trip
-               channel
-               (encode-reflection-request :file-by-filename filename)
-               :context context
-               :version version)))
-    (when (eq (getf resp :type) :error-response)
-      (error 'grpc-call-error
-             :call-error (getf resp :error-code)
-             :status-message (getf resp :error-message)))
-    (getf resp :file-descriptor-protos)))
+  (getf (%reflection-round-trip
+         channel
+         (encode-reflection-request :file-by-filename filename)
+         :context context
+         :version version)
+        :file-descriptor-protos))

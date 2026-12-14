@@ -29,8 +29,8 @@ wait-for-thread-pool, drains queued tasks on shutdown, and rejects tasks
 submitted after shutdown."
   (let* ((pool (cl-grpc:make-thread-pool :max-threads 2 :name "test-pool"))
          (lock (bordeaux-threads:make-lock "test-pool-lock"))
-         (ready-cv (bordeaux-threads:make-condition-variable :name "test-pool-ready-cv"))
-         (release-cv (bordeaux-threads:make-condition-variable :name "test-pool-release-cv"))
+         (ready-cv (cl-grpc::make-condvar :name "test-pool-ready-cv"))
+         (release-cv (cl-grpc::make-condvar :name "test-pool-release-cv"))
          (active 0)
          (max-observed-active 0)
          (completed nil)
@@ -48,18 +48,18 @@ submitted after shutdown."
                      (incf active)
                      (when (> active max-observed-active)
                        (setf max-observed-active active))
-                     (bordeaux-threads:condition-notify ready-cv)
+                     (cl-grpc::condvar-notify ready-cv)
                      (loop until release-p
-                           do (bordeaux-threads:condition-wait release-cv lock))
-                     (bordeaux-threads:condition-notify release-cv)
+                           do (cl-grpc::condvar-wait release-cv lock))
+                     (cl-grpc::condvar-notify release-cv)
                      (decf active)
                      (push task-id completed)))))))
            ;; Wait until 2 workers are simultaneously active.
            (bordeaux-threads:with-lock-held (lock)
              (loop until (= active 2)
-                   do (bordeaux-threads:condition-wait ready-cv lock))
+                   do (cl-grpc::condvar-wait ready-cv lock))
              (setf release-p t)
-             (bordeaux-threads:condition-notify release-cv))
+             (cl-grpc::condvar-notify release-cv))
            (cl-grpc:wait-for-thread-pool pool)
            (bordeaux-threads:with-lock-held (lock)
              (assert-eql 2 max-observed-active)
@@ -67,6 +67,9 @@ submitted after shutdown."
              (assert-equal '(0 1 2 3 4 5) (sort (copy-list completed) #'<)))
            (cl-grpc:shutdown-thread-pool pool :wait-p t)
            (assert-false (cl-grpc:thread-pool-submit pool (lambda () nil))))
+      (bordeaux-threads:with-lock-held (lock)
+        (setf release-p t)
+        (cl-grpc::condvar-broadcast release-cv))
       (cl-grpc:shutdown-thread-pool pool :wait-p nil)))
   ;; Verify min-threads pre-spawns workers and invalid bounds signal error.
   (let ((pool (cl-grpc:make-thread-pool :max-threads 3 :min-threads 2)))
@@ -307,3 +310,57 @@ key/value checks, comma-joined -bin values, and the RST_STREAM status table."
     (assert-condition error
                       (cl-grpc:with-ssl-channel (channel ("localhost:1" ()))
                         channel))))
+
+(deftest test-print-object-cycle-safe-and-condition-reports (unit-suite)
+  "Validate lock-free, cycle-safe PRINT-OBJECT across structs/classes, condition
+reports/readers, and unknown proto service rejection."
+  ;; Cyclic HTTP/2 connection <-> stream graph must print without stack overflow.
+  (multiple-value-bind (c-tr s-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((conn (cl-grpc::%make-http2-connection :transport c-tr :role :client))
+          (pool (cl-grpc:make-thread-pool :max-threads 1 :name "print-pool"))
+          (channel (cl-grpc:make-channel "127.0.0.1:1"))
+          (listener #+(or sbcl ccl) (cl-grpc:make-tcp-listener "127.0.0.1:0")
+                    #-(or sbcl ccl) nil)
+          (server (cl-grpc::%make-grpc-server)))
+      (unwind-protect
+           (let* ((stream (cl-grpc::%make-http2-stream :id 1 :connection conn))
+                  (call (cl-grpc::make-call :connection conn :stream stream
+                                            :method-name "/test.Svc/Ping"))
+                  (ac (cl-grpc::make-async-call :inner-call call))
+                  (frame (cl-grpc::make-http2-frame :type 0 :flags 0 :stream-id 1))
+                  (tok (cl-grpc::%make-cancel-token))
+                  (hctx (cl-grpc::make-hpack-context))
+                  (mbuf (cl-grpc::make-grpc-message-buffer))
+                  (sd (cl-grpc:make-status-details :code 3 :message "bad"))
+                  (hs (cl-grpc:make-health-service))
+                  (rs (cl-grpc:make-reflection-service))
+                  (subch (cl-grpc::make-subchannel "127.0.0.1:1")))
+             (setf (gethash 1 (cl-grpc::http2-connection-streams conn)) stream)
+             (dolist (obj (remove nil
+                                  (list c-tr (cl-grpc::pipe-transport-read-end c-tr)
+                                        listener conn stream frame tok call ac
+                                        channel (cl-grpc::channel-subchannel-pool channel) subch
+                                        server pool hctx mbuf sd hs rs)))
+               (let ((printed (prin1-to-string obj)))
+                 (assert-true (stringp printed))
+                 (assert-true (plusp (length printed)))
+                 (assert-true (< (length printed) 512)))))
+        (cl-grpc:shutdown-thread-pool pool :wait-p t)
+        (cl-grpc:close-channel channel)
+        (when listener (cl-grpc:listener-close listener))
+        (cl-grpc:transport-close c-tr)
+        (cl-grpc:transport-close s-tr))))
+  ;; Condition reports and readers
+  (let ((se (make-condition 'cl-grpc:http2-stream-error
+                            :stream-id 7 :error-code 1 :message "bad frame"))
+        (ge (make-condition 'cl-grpc:gzip-size-limit-error :limit 128)))
+    (assert-eql 7 (cl-grpc:http2-stream-error-id se))
+    (assert-eql 1 (cl-grpc:http2-error-code se))
+    (assert-equal "bad frame" (cl-grpc:http2-error-message se))
+    (assert-true (search "stream 7" (princ-to-string se)))
+    (assert-eql 128 (cl-grpc:gzip-error-limit ge))
+    (assert-true (plusp (length (cl-grpc:gzip-error-message ge))))
+    (assert-true (search "128" (cl-grpc:gzip-error-message ge))))
+  ;; Unknown cl-protobufs service signals a clear error
+  (assert-condition error
+                    (cl-grpc:run-grpc-proto-server "127.0.0.1:0" 'no-such-proto-service)))

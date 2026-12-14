@@ -19,7 +19,7 @@ or in-memory pipes) underneath HTTP/2 connections."))
 
 (define-condition transport-timeout (error)
   ()
-  (:report "Timed out waiting for data on a cl-grpc transport."))
+  (:report "Timed out during I/O on a cl-grpc transport."))
 
 (defgeneric transport-read-exact (transport buffer &key start end timeout)
   (:documentation
@@ -38,7 +38,31 @@ non-NIL and the octets do not all arrive in time, signals TRANSPORT-TIMEOUT."))
   "Optional monotonic deadline in seconds inherited by TCP-TRANSPORT writes when
 :TIMEOUT is omitted, allowing write deadlines to pass through wrapping transports.")
 
-(defgeneric transport-write-all (transport buffer &key start end &allow-other-keys)
+(defun %timeout-to-deadline (timeout)
+  "Converts a TIMEOUT duration in seconds to a monotonic deadline, or NIL."
+  (when timeout
+    (+ (monotonic-time-seconds) (float timeout 1.0d0))))
+
+(defun %effective-write-deadline (timeout)
+  "Computes the effective monotonic write deadline combining explicit TIMEOUT
+with *TRANSPORT-WRITE-DEADLINE* (using the earlier deadline if both are set)."
+  (let ((explicit (%timeout-to-deadline timeout))
+        (inherited *transport-write-deadline*))
+    (cond
+      ((and explicit inherited) (min explicit inherited))
+      (explicit explicit)
+      (t inherited))))
+
+(defun %remaining-timeout-or-error (deadline)
+  "Returns remaining seconds until monotonic DEADLINE (or NIL when DEADLINE is
+NIL), signalling TRANSPORT-TIMEOUT if DEADLINE has expired."
+  (when deadline
+    (let ((remaining (- deadline (monotonic-time-seconds))))
+      (unless (plusp remaining)
+        (error 'transport-timeout))
+      remaining)))
+
+(defgeneric transport-write-all (transport buffer &key start end timeout &allow-other-keys)
   (:documentation
    "Writes all octets in BUFFER[START..END) to TRANSPORT and flushes.
 When TIMEOUT (seconds) is non-NIL and the write does not complete in time,
@@ -295,6 +319,12 @@ passes. Returns :READY, :CLOSED or :TIMEOUT."
      (lock :initform (bordeaux-threads:make-lock "tcp-transport-lock")
            :reader tcp-transport-lock)))
 
+  (defmethod print-object ((tr tcp-transport) stream)
+    (print-unreadable-object (tr stream :type t :identity t)
+      (format stream "~S ~A"
+              (ignore-errors (transport-peer-address tr))
+              (if (tcp-transport-open-p tr) "open" "closed"))))
+
   (defun %tcp-transport-close-fds-locked (tr)
     "Closes socket and wakeup pipe FDs once no I/O ops remain. Caller holds TR lock."
     (unless (tcp-transport-fds-closed-p tr)
@@ -426,80 +456,58 @@ and IPv6 addresses via getaddrinfo and tries each candidate until one connects."
            (let ((fd (tcp-transport-fd tr))
                  (wake-rfd (tcp-transport-wake-rfd tr))
                  (buf-len (length read-buf))
-                 (deadline (when timeout (+ (monotonic-time-seconds) timeout))))
+                 (deadline (%timeout-to-deadline timeout)))
              (declare (type fixnum buf-len))
              (loop while (< pos end)
-                   do (let ((need (- end pos)))
+                   do (let* ((need (- end pos))
+                             (direct-p (>= need buf-len)))
                         (declare (type fixnum need))
-                        (if (>= need buf-len)
-                            ;; Large read: read directly into caller's buffer.
-                            (multiple-value-bind (n errno)
+                        (multiple-value-bind (n errno)
+                            (if direct-p
+                                ;; Large read: read directly into caller's buffer.
                                 (sb-sys:with-pinned-objects (vec)
                                   (sb-unix:unix-read
                                    fd
                                    (sb-sys:sap+ (sb-sys:vector-sap vec) pos)
                                    need))
-                              (cond
-                                ((and n (plusp n))
-                                 (incf pos n))
-                                ((eql n 0)
-                                 (if (= pos start)
-                                     (return-from transport-read-exact nil)
-                                     (error "Unexpected EOF on TCP transport after ~D of ~D bytes"
-                                            (- pos start) (- end start))))
-                                ((eql errno sb-unix:eintr)
-                                 nil)
-                                ((or (eql errno sb-unix:eagain)
-                                     (eql errno sb-unix:ewouldblock))
-                                 (ecase (%poll-fd-or-wakeup fd wake-rfd :input deadline)
-                                   (:ready)
-                                   (:timeout (error 'transport-timeout))
-                                   (:closed
-                                    (if (= pos start)
-                                        (return-from transport-read-exact nil)
-                                        (error "TCP transport closed mid-read after ~D of ~D bytes"
-                                               (- pos start) (- end start))))))
-                                (t
-                                 (if (and (= pos start) (not (tcp-transport-open-p tr)))
-                                     (return-from transport-read-exact nil)
-                                     (error "TCP read failed (errno ~D)" errno)))))
-                            ;; Small/medium read: refill read-buf in one syscall.
-                            (multiple-value-bind (n errno)
+                                ;; Small/medium read: refill read-buf in one syscall.
                                 (sb-sys:with-pinned-objects (read-buf)
                                   (sb-unix:unix-read
                                    fd
                                    (sb-sys:vector-sap read-buf)
-                                   buf-len))
-                              (cond
-                                ((and n (plusp n))
+                                   buf-len)))
+                          (cond
+                            ((and n (plusp n))
+                             (if direct-p
+                                 (incf pos n)
                                  (let ((take (min n need)))
                                    (replace vec read-buf
                                             :start1 pos :end1 (+ pos take)
                                             :start2 0 :end2 take)
                                    (incf pos take)
                                    (setf (tcp-transport-read-pos tr) take
-                                         (tcp-transport-read-end tr) n)))
-                                ((eql n 0)
-                                 (if (= pos start)
-                                     (return-from transport-read-exact nil)
-                                     (error "Unexpected EOF on TCP transport after ~D of ~D bytes"
-                                            (- pos start) (- end start))))
-                                ((eql errno sb-unix:eintr)
-                                 nil)
-                                ((or (eql errno sb-unix:eagain)
-                                     (eql errno sb-unix:ewouldblock))
-                                 (ecase (%poll-fd-or-wakeup fd wake-rfd :input deadline)
-                                   (:ready)
-                                   (:timeout (error 'transport-timeout))
-                                   (:closed
-                                    (if (= pos start)
-                                        (return-from transport-read-exact nil)
-                                        (error "TCP transport closed mid-read after ~D of ~D bytes"
-                                               (- pos start) (- end start))))))
-                                (t
-                                 (if (and (= pos start) (not (tcp-transport-open-p tr)))
-                                     (return-from transport-read-exact nil)
-                                     (error "TCP read failed (errno ~D)" errno))))))))
+                                         (tcp-transport-read-end tr) n))))
+                            ((eql n 0)
+                             (if (= pos start)
+                                 (return-from transport-read-exact nil)
+                                 (error "Unexpected EOF on TCP transport after ~D of ~D bytes"
+                                        (- pos start) (- end start))))
+                            ((eql errno sb-unix:eintr)
+                             nil)
+                            ((or (eql errno sb-unix:eagain)
+                                 (eql errno sb-unix:ewouldblock))
+                             (ecase (%poll-fd-or-wakeup fd wake-rfd :input deadline)
+                               (:ready)
+                               (:timeout (error 'transport-timeout))
+                               (:closed
+                                (if (= pos start)
+                                    (return-from transport-read-exact nil)
+                                    (error "TCP transport closed mid-read after ~D of ~D bytes"
+                                           (- pos start) (- end start))))))
+                            (t
+                             (if (and (= pos start) (not (tcp-transport-open-p tr)))
+                                 (return-from transport-read-exact nil)
+                                 (error "TCP read failed (errno ~D)" errno)))))))
              (unless (eq vec buffer)
                (replace buffer vec :start1 start :end1 end :start2 start :end2 end))
              t)
@@ -521,10 +529,7 @@ and IPv6 addresses via getaddrinfo and tries each candidate until one connects."
                ;; sb-bsd-sockets:socket-send has no :start offset parameter).
                (flags (logior sb-bsd-sockets-internal::msg-dontwait
                               #+linux sb-bsd-sockets-internal::msg-nosignal))
-               (deadline (cond
-                           (timeout (+ (monotonic-time-seconds) (float timeout 1.0d0)))
-                           (*transport-write-deadline* *transport-write-deadline*)
-                           (t nil)))
+               (deadline (%effective-write-deadline timeout))
                (pos start))
            (declare (type octet-vector vec)
                     (type fixnum start end pos))
@@ -586,6 +591,30 @@ and IPv6 addresses via getaddrinfo and tries each candidate until one connects."
     (:documentation
      "Passive TCP or Unix domain socket listener backed by sb-bsd-sockets."))
 
+  (defmethod print-object ((listener tcp-listener) stream)
+    (print-unreadable-object (listener stream :type t :identity t)
+      (let ((port (ignore-errors (listener-port listener))))
+        (format stream "~@[port ~D ~]~A"
+                (when (and (integerp port) (plusp port)) port)
+                (if (tcp-listener-open-p listener) "open" "closed")))))
+
+  (defun %wrap-listener-socket (sock port)
+    (setf (sb-bsd-sockets:non-blocking-mode sock) t)
+    (multiple-value-bind (rfd wfd) (%make-wakeup-pipe)
+      (let ((listener
+              (make-instance 'tcp-listener
+                             :socket sock
+                             :fd (sb-bsd-sockets:socket-file-descriptor sock)
+                             :wake-rfd rfd
+                             :wake-wfd wfd
+                             :port port)))
+        (sb-ext:finalize listener
+                         (lambda ()
+                           (ignore-errors (sb-unix:unix-close rfd))
+                           (ignore-errors (sb-unix:unix-close wfd)))
+                         :dont-save t)
+        listener)))
+
   (defun %tcp-listener-close-fds-locked (listener)
     (unless (tcp-listener-fds-closed-p listener)
       (setf (tcp-listener-fds-closed-p listener) t)
@@ -611,21 +640,7 @@ Returns a TCP-LISTENER with LISTENER-PORT 0."
             (sb-bsd-sockets:socket-bind
              sock (if abstract-p (subseq path 1) path))
             (sb-bsd-sockets:socket-listen sock backlog)
-            (setf (sb-bsd-sockets:non-blocking-mode sock) t)
-            (multiple-value-bind (rfd wfd) (%make-wakeup-pipe)
-              (let ((listener
-                      (make-instance 'tcp-listener
-                                     :socket sock
-                                     :fd (sb-bsd-sockets:socket-file-descriptor sock)
-                                     :wake-rfd rfd
-                                     :wake-wfd wfd
-                                     :port 0)))
-                (sb-ext:finalize listener
-                                 (lambda ()
-                                   (ignore-errors (sb-unix:unix-close rfd))
-                                   (ignore-errors (sb-unix:unix-close wfd)))
-                                 :dont-save t)
-                listener)))
+            (%wrap-listener-socket sock 0))
         (error (e)
           (ignore-errors (sb-bsd-sockets:socket-close sock))
           (error e)))))
@@ -653,24 +668,10 @@ IPv4/IPv6 addresses, and unix:/path for Unix domain sockets). Returns a TCP-LIST
               (setf (sb-bsd-sockets:sockopt-reuse-address sock) t)
               (sb-bsd-sockets:socket-bind sock ip-vec port)
               (sb-bsd-sockets:socket-listen sock backlog)
-              (setf (sb-bsd-sockets:non-blocking-mode sock) t)
               (multiple-value-bind (bound-addr bound-port)
                   (sb-bsd-sockets:socket-name sock)
                 (declare (ignore bound-addr))
-                (multiple-value-bind (rfd wfd) (%make-wakeup-pipe)
-                  (let ((listener
-                          (make-instance 'tcp-listener
-                                         :socket sock
-                                         :fd (sb-bsd-sockets:socket-file-descriptor sock)
-                                         :wake-rfd rfd
-                                         :wake-wfd wfd
-                                         :port bound-port)))
-                    (sb-ext:finalize listener
-                                     (lambda ()
-                                       (ignore-errors (sb-unix:unix-close rfd))
-                                       (ignore-errors (sb-unix:unix-close wfd)))
-                                     :dont-save t)
-                    listener))))
+                (%wrap-listener-socket sock bound-port)))
           (error (e)
             (ignore-errors (sb-bsd-sockets:socket-close sock))
             (error e))))))
@@ -874,6 +875,12 @@ WAKE-RFD signals closure, or DEADLINE passes. Returns :READY, :CLOSED or :TIMEOU
     (:documentation
      "Non-blocking TCP or Unix domain socket transport backed by CCL sockets."))
 
+  (defmethod print-object ((tr tcp-transport) stream)
+    (print-unreadable-object (tr stream :type t :identity t)
+      (format stream "~S ~A"
+              (ignore-errors (transport-peer-address tr))
+              (if (tcp-transport-open-p tr) "open" "closed"))))
+
   (defun %ccl-transport-close-fds-locked (tr)
     "Closes socket and wakeup pipe FDs once no I/O ops remain. Caller holds TR lock."
     (unless (tcp-transport-fds-closed-p tr)
@@ -1031,7 +1038,7 @@ client connection to ADDRESS using CCL:MAKE-SOCKET and returns a TCP-TRANSPORT."
       (unwind-protect
            (let ((fd (tcp-transport-fd tr))
                  (wake-rfd (tcp-transport-wake-rfd tr))
-                 (deadline (when timeout (+ (monotonic-time-seconds) timeout)))
+                 (deadline (%timeout-to-deadline timeout))
                  (eintr (%ccl-const "EINTR"))
                  (eagain (%ccl-const "EAGAIN"))
                  (ewouldblock (%ccl-const "EWOULDBLOCK")))
@@ -1098,10 +1105,7 @@ client connection to ADDRESS using CCL:MAKE-SOCKET and returns a TCP-TRANSPORT."
                (flags (logior (%ccl-const "MSG_DONTWAIT")
                               #+linux-target (%ccl-const "MSG_NOSIGNAL")
                               #-linux-target 0))
-               (deadline (cond
-                           (timeout (+ (monotonic-time-seconds) (float timeout 1.0d0)))
-                           (*transport-write-deadline* *transport-write-deadline*)
-                           (t nil)))
+               (deadline (%effective-write-deadline timeout))
                (eintr (%ccl-const "EINTR"))
                (eagain (%ccl-const "EAGAIN"))
                (ewouldblock (%ccl-const "EWOULDBLOCK"))
@@ -1172,6 +1176,24 @@ client connection to ADDRESS using CCL:MAKE-SOCKET and returns a TCP-TRANSPORT."
     (:documentation
      "Passive TCP or Unix domain socket listener backed by CCL sockets."))
 
+  (defmethod print-object ((listener tcp-listener) stream)
+    (print-unreadable-object (listener stream :type t :identity t)
+      (let ((port (ignore-errors (listener-port listener))))
+        (format stream "~@[port ~D ~]~A"
+                (when (and (integerp port) (plusp port)) port)
+                (if (tcp-listener-open-p listener) "open" "closed")))))
+
+  (defun %ccl-wrap-listener-socket (sock port)
+    (multiple-value-bind (rfd wfd) (%ccl-make-wakeup-pipe)
+      (let ((listener (make-instance 'tcp-listener
+                                     :socket sock
+                                     :fd (ccl:socket-os-fd sock)
+                                     :wake-rfd rfd
+                                     :wake-wfd wfd
+                                     :port port)))
+        (ccl:terminate-when-unreachable listener)
+        listener)))
+
   (defun %ccl-listener-close-fds-locked (listener)
     (unless (tcp-listener-fds-closed-p listener)
       (setf (tcp-listener-fds-closed-p listener) t)
@@ -1202,15 +1224,7 @@ LISTENER-PORT 0."
                                    :format :binary
                                    :sharing :external)))
         (handler-case
-            (multiple-value-bind (rfd wfd) (%ccl-make-wakeup-pipe)
-              (let ((listener (make-instance 'tcp-listener
-                                             :socket sock
-                                             :fd (ccl:socket-os-fd sock)
-                                             :wake-rfd rfd
-                                             :wake-wfd wfd
-                                             :port 0)))
-                (ccl:terminate-when-unreachable listener)
-                listener))
+            (%ccl-wrap-listener-socket sock 0)
           (error (e)
             (ignore-errors (close sock))
             (error e))))))
@@ -1244,16 +1258,7 @@ BACKLOG using CCL:MAKE-SOCKET."
                                     :format :binary
                                     :sharing :external)))
         (handler-case
-            (let ((bound-port (ccl:local-port sock)))
-              (multiple-value-bind (rfd wfd) (%ccl-make-wakeup-pipe)
-                (let ((listener (make-instance 'tcp-listener
-                                               :socket sock
-                                               :fd (ccl:socket-os-fd sock)
-                                               :wake-rfd rfd
-                                               :wake-wfd wfd
-                                               :port bound-port)))
-                  (ccl:terminate-when-unreachable listener)
-                  listener)))
+            (%ccl-wrap-listener-socket sock (ccl:local-port sock))
           (error (e)
             (ignore-errors (close sock))
             (error e))))))
@@ -1349,10 +1354,21 @@ CCL:ACCEPT-CONNECTION and returns a TCP-TRANSPORT, or NIL if LISTENER is closed.
   (chunk-offset 0 :type fixnum)
   (closed-p nil :type boolean))
 
+(defmethod print-object ((ep pipe-endpoint) stream)
+  (print-unreadable-object (ep stream :type t :identity t)
+    (format stream "~A" (if (pipe-endpoint-closed-p ep) "closed" "open"))))
+
 (defclass pipe-transport (transport)
   ((read-end :initarg :read-end :reader pipe-transport-read-end)
    (write-end :initarg :write-end :reader pipe-transport-write-end)
    (peer-address :initarg :peer-address :initform "pipe" :reader transport-peer-address)))
+
+(defmethod print-object ((tr pipe-transport) stream)
+  (print-unreadable-object (tr stream :type t :identity t)
+    (let ((we (ignore-errors (pipe-transport-write-end tr))))
+      (format stream "~S ~A"
+              (ignore-errors (transport-peer-address tr))
+              (if (and we (not (pipe-endpoint-closed-p we))) "open" "closed")))))
 
 (defun make-pipe-transport-pair ()
   "Returns (VALUES endpoint-a endpoint-b) connected by full-duplex in-memory pipes."
@@ -1393,7 +1409,7 @@ CCL:ACCEPT-CONNECTION and returns a TCP-TRANSPORT, or NIL if LISTENER is closed.
                                  &key (start 0) (end (length buffer)) timeout)
   (%check-buffer-bounds buffer start end)
   (let ((re (pipe-transport-read-end tr))
-        (deadline (when timeout (+ (monotonic-time-seconds) timeout)))
+        (deadline (%timeout-to-deadline timeout))
         (pos start))
     (bordeaux-threads:with-lock-held ((pipe-endpoint-lock re))
       (loop while (< pos end)

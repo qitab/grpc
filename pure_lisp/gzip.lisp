@@ -22,6 +22,13 @@
              (format s "Decompressed gzip payload exceeds limit ~D"
                      (gzip-error-limit c)))))
 
+(defmethod gzip-error-message ((c gzip-size-limit-error))
+  (let ((msg (call-next-method)))
+    (if (and msg (plusp (length msg)))
+        msg
+        (format nil "Decompressed gzip payload exceeds limit ~D"
+                (gzip-error-limit c)))))
+
 ;;; IEEE 802.3 CRC-32
 
 (defparameter *crc32-table*
@@ -381,8 +388,18 @@ Signals GZIP-SIZE-LIMIT-ERROR if output would exceed MAX-OUTPUT-SIZE."
                (error 'gzip-error :message "Corrupt stored block length check"))
              (when (and max-output-size (> (+ (length out) len) max-output-size))
                (error 'gzip-size-limit-error :limit max-output-size))
-             (loop repeat len
-                   do (vector-push-extend (%br-read-byte-aligned br) out))))
+             (let ((rem len))
+               (declare (type fixnum rem))
+               (loop while (and (plusp rem) (>= (bit-reader-bit-count br) 8))
+                     do (vector-push-extend (%br-read-bits br 8) out)
+                        (decf rem))
+               (when (plusp rem)
+                 (let ((pos (bit-reader-pos br)))
+                   (declare (type fixnum pos))
+                   (when (> (+ pos rem) (bit-reader-end br))
+                     (error 'gzip-error :message "Unexpected end of DEFLATE stream"))
+                   (append-octets out vec :start pos :end (+ pos rem))
+                   (setf (bit-reader-pos br) (+ pos rem)))))))
           (1
            (%inflate-huffman-block br *fixed-lit-decoder* *fixed-dist-decoder*
                                    out max-output-size))
@@ -517,8 +534,7 @@ block, setting the BFINAL bit when FINAL-P is true."
     (vector-push-extend (logand (ash len -8) #xFF) out)
     (vector-push-extend (logand nlen #xFF) out)
     (vector-push-extend (logand (ash nlen -8) #xFF) out)
-    (loop for i of-type fixnum from start below end
-          do (vector-push-extend (aref vec i) out))))
+    (append-octets out vec :start start :end end)))
 
 ;;; Length-Limited Canonical Huffman Construction (Package-Merge)
 
@@ -815,18 +831,18 @@ it to BW with BFINAL set according to FINAL-P."
 (defconstant +deflate-block-max-raw-bytes+ 65270
   "Maximum raw input bytes per DEFLATE block so stored fallback fits in 65535 bytes.")
 
-(defun deflate-compress (octets &key (start 0) (end (length octets)))
-  "Compresses OCTETS[START..END) into an RFC 1951 DEFLATE stream using LZ77 and
-per-block optimal selection among dynamic Huffman (BTYPE=2), fixed Huffman
-(BTYPE=1), and stored blocks (BTYPE=0)."
-  (let* ((vec (ensure-octet-vector octets))
-         (total (- end start)))
-    (declare (type octet-vector vec) (type fixnum start end total))
+(defun %deflate-compress-into (out vec start end)
+  "Compresses VEC[START..END) into an RFC 1951 DEFLATE stream appended to
+growable octet vector OUT."
+  (declare (type octet-vector vec) (type fixnum start end))
+  (let ((total (- end start)))
+    (declare (type fixnum total))
     (when (zerop total)
       ;; Single final fixed-Huffman block containing only End-Of-Block (256): 2 bytes.
-      (return-from deflate-compress
-        (make-array 2 :element-type 'octet :initial-contents '(#x03 #x00))))
-    (let* ((bw (%make-bit-writer :out (make-growable-octet-vector (max 32 (ash total -1)))))
+      (vector-push-extend #x03 out)
+      (vector-push-extend #x00 out)
+      (return-from %deflate-compress-into out))
+    (let* ((bw (%make-bit-writer :out out))
            ;; 12-bit hash table (4096 buckets) with bounded chain probing.
            (head (make-array 4096 :element-type 'fixnum :initial-element -1))
            (prev (make-array (min total 32768) :element-type 'fixnum :initial-element -1))
@@ -937,33 +953,47 @@ per-block optimal selection among dynamic Huffman (BTYPE=2), fixed Huffman
                               tok-litlen tok-dist tok-count
                               lit-freqs dist-freqs extra-bits t))
       (%bw-flush bw)
-      (growable-to-octet-vector (bit-writer-out bw)))))
+      out)))
+
+(defun deflate-compress (octets &key (start 0) (end (length octets)))
+  "Compresses OCTETS[START..END) into an RFC 1951 DEFLATE stream using LZ77 and
+per-block optimal selection among dynamic Huffman (BTYPE=2), fixed Huffman
+(BTYPE=1), and stored blocks (BTYPE=0)."
+  (let* ((vec (ensure-octet-vector octets))
+         (total (- end start)))
+    (declare (type octet-vector vec) (type fixnum start end total))
+    (when (zerop total)
+      (return-from deflate-compress
+        (make-array 2 :element-type 'octet :initial-contents '(#x03 #x00))))
+    (let ((out (make-growable-octet-vector (max 32 (ash total -1)))))
+      (%deflate-compress-into out vec start end)
+      (growable-to-octet-vector out))))
 
 ;;; RFC 1952 Gzip Wrapper
+
+(defparameter *gzip-header-bytes*
+  (make-array 10 :element-type 'octet
+                 :initial-contents '(#x1F #x8B 8 0 0 0 0 0 0 #xFF))
+  "Static 10-byte RFC 1952 gzip header (CM=deflate, FLG=0, OS=unknown).")
 
 (defun gzip-compress (octets &key (start 0) (end (length octets)))
   "Compresses OCTETS[START..END) into an RFC 1952 gzip octet-vector."
   (let* ((vec (ensure-octet-vector octets))
-         (deflated (deflate-compress vec :start start :end end))
-         (dlen (length deflated))
-         (out (make-octet-vector (+ 10 dlen 8)))
+         (total (- end start))
+         (buf (make-growable-octet-vector (+ 18 (max 32 (ash total -1)))))
          (crc (crc32-octets vec :start start :end end))
-         (isize (logand #xFFFFFFFF (- end start))))
-    ;; 10-byte RFC 1952 gzip header
-    (setf (aref out 0) #x1F
-          (aref out 1) #x8B
-          (aref out 2) 8     ; CM = deflate
-          (aref out 3) 0     ; FLG = none
-          (aref out 4) 0
-          (aref out 5) 0
-          (aref out 6) 0
-          (aref out 7) 0
-          (aref out 8) 0     ; XFL
-          (aref out 9) #xFF) ; OS = unknown
-    (replace out deflated :start1 10)
-    (write-u32-le out (+ 10 dlen) crc)
-    (write-u32-le out (+ 14 dlen) isize)
-    out))
+         (isize (logand #xFFFFFFFF total)))
+    (declare (type octet-vector vec) (type fixnum start end total))
+    (append-octets buf *gzip-header-bytes*)
+    (%deflate-compress-into buf vec start end)
+    (let* ((pos (fill-pointer buf))
+           (final-len (+ pos 8))
+           (out (make-octet-vector final-len)))
+      (declare (type fixnum pos final-len) (type octet-vector out))
+      (replace out buf :end1 pos :end2 pos)
+      (write-u32-le out pos crc)
+      (write-u32-le out (+ pos 4) isize)
+      out)))
 
 (defun %gzip-decompress-member (vec start end max-output-size)
   "Decompresses a single RFC 1952 gzip member from VEC[START..END), enforcing

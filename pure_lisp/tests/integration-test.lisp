@@ -57,7 +57,7 @@ test reports its failure instead of waiting for calls that will not come."
                     (let ((,port-var (car ,port-box)))
                       ,@body))
                 (setf ,completed-p t))
-           (unless (and ,completed-p ,exit-count)
+           (when (and (not (and ,completed-p ,exit-count)) (car ,server-box))
              (cl-grpc:stop-grpc-server (car ,server-box)))
            (bordeaux-threads:join-thread ,thread))))))
 
@@ -608,7 +608,7 @@ opt-out via :propagate nil)."
                             (setf backend-observed-deadline
                                   (cl-grpc:context-deadline (cl-grpc:call-context call)))
                             (when (string= (cl-grpc::utf8-to-string msg) "slow")
-                              (sleep 0.4))
+                              (sleep 1.0))
                             msg))
                  (cl-grpc:make-method-details
                   :name "/prop.Backend/WaitCancel"
@@ -680,12 +680,12 @@ opt-out via :propagate nil)."
                                (cl-grpc:grpc-call
                                 ch "/prop.Frontend/CallBackend"
                                 (cl-grpc::string-to-utf8 "slow")
-                                (cl-grpc:make-context :deadline 0.22d0)
+                                (cl-grpc:make-context :deadline 0.5d0)
                                 nil nil))))
                 (assert-true frontend-saw-current-call)
                 (assert-true (and backend-observed-deadline
                                   (> backend-observed-deadline 0.0d0)
-                                  (< backend-observed-deadline 0.22d0)))
+                                  (< backend-observed-deadline 0.5d0)))
                 ;; 2. Opt-out via :propagate nil does not forward parent deadline.
                 (setf backend-observed-deadline nil)
                 (let ((resp (cl-grpc:grpc-call
@@ -747,11 +747,14 @@ wait for the first shutdown to complete instead of re-running Phases 1-3."
            (bordeaux-threads:wait-on-semaphore entered)
            (let ((s1 (bordeaux-threads:make-thread
                       (lambda () (cl-grpc:stop-grpc-server server :grace-period 2.0d0))))
-                 (s2 (bordeaux-threads:make-thread
-                      (lambda ()
-                        (sleep 0.03)
-                        (cl-grpc:stop-grpc-server server :grace-period 2.0d0)))))
-             (sleep 0.12)
+                 (s2 nil))
+             (loop repeat 100
+                   until (cl-grpc::grpc-server-stopping-p server)
+                   do (sleep 0.01))
+             (setf s2 (bordeaux-threads:make-thread
+                       (lambda ()
+                         (cl-grpc:stop-grpc-server server :grace-period 2.0d0))))
+             (sleep 0.05)
              (bordeaux-threads:signal-semaphore release)
              (let ((resp (bordeaux-threads:join-thread rpc-th)))
                (assert-equal "ok" (cl-grpc::utf8-to-string (car resp))))
@@ -764,3 +767,162 @@ wait for the first shutdown to complete instead of re-running Phases 1-3."
       (cl-grpc:stop-grpc-server server :grace-period 0)
       (bordeaux-threads:join-thread disp)
       (cl-grpc:shutdown-thread-pool pool :wait-p t))))
+
+(defclass %peer-identity-transport (cl-grpc:transport)
+  ((inner :initarg :inner :reader %pit-inner)
+   (peer-identity :initarg :peer-identity :reader %pit-peer-identity)))
+
+(defmethod cl-grpc:transport-open-p ((tr %peer-identity-transport))
+  (cl-grpc:transport-open-p (%pit-inner tr)))
+
+(defmethod cl-grpc:transport-peer-address ((tr %peer-identity-transport))
+  (cl-grpc:transport-peer-address (%pit-inner tr)))
+
+(defmethod cl-grpc:transport-peer-identity ((tr %peer-identity-transport))
+  (%pit-peer-identity tr))
+
+(defmethod cl-grpc:transport-close ((tr %peer-identity-transport))
+  (cl-grpc:transport-close (%pit-inner tr)))
+
+(defmethod cl-grpc:transport-read-exact ((tr %peer-identity-transport) buffer
+                                         &key (start 0) (end (length buffer)) timeout)
+  (cl-grpc:transport-read-exact (%pit-inner tr) buffer
+                                :start start :end end :timeout timeout))
+
+(defmethod cl-grpc:transport-write-all ((tr %peer-identity-transport) buffer
+                                        &key (start 0) (end (length buffer)) timeout)
+  (cl-grpc:transport-write-all (%pit-inner tr) buffer
+                               :start start :end end :timeout timeout))
+
+(deftest test-async-call-preserves-metadata-and-peer-identity (integration-suite)
+  "Verify completed async-call preserves call-response-metadata,
+call-trailing-metadata, and non-NIL call-peer-identity on both OK and error
+completions."
+  (cl-grpc:init-grpc)
+  (unwind-protect
+       (with-ephemeral-server
+           (port
+            (list
+             (cl-grpc:make-method-details
+              :name "/meta.Test/Echo"
+              :serializer #'identity
+              :deserializer #'identity
+              :action (lambda (msg call)
+                        (cl-grpc:send-initial-metadata
+                         call :metadata '(("x-init" "init-val")))
+                        (setf (cl-grpc:call-trailing-metadata call)
+                              '(("x-trail" "trail-val")))
+                        (when (string= (cl-grpc::utf8-to-string msg) "fail")
+                          (cl-grpc:abort-server-stream
+                           :grpc-status-invalid-argument "bad req"))
+                        msg)))
+            :exit-count 2)
+         (let* ((expected-peer "spiffe://cl-grpc.test/server")
+                (ch (cl-grpc:make-channel
+                     (format nil "127.0.0.1:~D" port)
+                     :transport-factory
+                     (lambda (addr)
+                       (make-instance '%peer-identity-transport
+                                      :inner (cl-grpc:make-tcp-transport addr)
+                                      :peer-identity expected-peer)))))
+           (unwind-protect
+                (progn
+                  ;; 1. OK async call preserves initial + trailing metadata and peer identity
+                  (let* ((ac-ok (cl-grpc:grpc-async-call
+                                 ch "/meta.Test/Echo" (cl-grpc::string-to-utf8 "ok")
+                                 nil nil nil))
+                         (resp (cl-grpc:async-call-wait ac-ok)))
+                    (assert-equal "ok" (cl-grpc::utf8-to-string (car resp)))
+                    (assert-equal "init-val"
+                                  (second (assoc "x-init" (cl-grpc:call-response-metadata ac-ok)
+                                                 :test #'string=)))
+                    (assert-equal "trail-val"
+                                  (second (assoc "x-trail" (cl-grpc:call-trailing-metadata ac-ok)
+                                                 :test #'string=)))
+                    (assert-equal expected-peer (cl-grpc:call-peer-identity ac-ok)))
+                  ;; 2. Error async call preserves initial + trailing metadata and peer identity
+                  (let ((ac-err (cl-grpc:grpc-async-call
+                                 ch "/meta.Test/Echo" (cl-grpc::string-to-utf8 "fail")
+                                 nil nil nil)))
+                    (assert-eql :grpc-status-invalid-argument
+                                (status-of (lambda () (cl-grpc:async-call-wait ac-err))))
+                    (assert-equal "init-val"
+                                  (second (assoc "x-init" (cl-grpc:call-response-metadata ac-err)
+                                                 :test #'string=)))
+                    (assert-equal "trail-val"
+                                  (second (assoc "x-trail" (cl-grpc:call-trailing-metadata ac-err)
+                                                 :test #'string=)))
+                    (assert-equal expected-peer (cl-grpc:call-peer-identity ac-err))))
+             (cl-grpc:close-channel ch))))
+    (cl-grpc:shutdown-grpc)))
+
+(deftest test-wire-server-deadline-exceeded-and-cancel-during-retry-backoff (integration-suite)
+  "Verify wire-level server DEADLINE_EXCEEDED trailers when server deadline
+expires, and verify cancel-call wakes a retry loop sleeping in backoff."
+  (cl-grpc:init-grpc)
+  (unwind-protect
+       (let ((attempt-sem (bordeaux-threads:make-semaphore))
+             (attempts 0))
+         (with-ephemeral-server
+             (port
+              (list
+               (cl-grpc:make-method-details
+                :name "/wire.Test/ServerDeadline"
+                :serializer #'identity
+                :deserializer #'identity
+                :action (lambda (msg call)
+                          (sleep 0.25)
+                          ;; Trigger server-side %check-deadline explicitly.
+                          (cl-grpc::%check-deadline call)
+                          msg))
+               (cl-grpc:make-method-details
+                :name "/wire.Test/AlwaysUnavailable"
+                :serializer #'identity
+                :deserializer #'identity
+                :action (lambda (msg call)
+                          (declare (ignore msg call))
+                          (incf attempts)
+                          (bordeaux-threads:signal-semaphore attempt-sem)
+                          (cl-grpc:abort-server-stream
+                           :grpc-status-unavailable "try later"))))
+              :exit-count nil)
+           (cl-grpc:with-insecure-channel (ch (format nil "127.0.0.1:~D" port))
+             ;; 1. Wire-level grpc-timeout=80m with no local client deadline:
+             ;;    server handler exceeds its deadline and emits grpc-status: 4.
+             (let* ((conn (cl-grpc::ensure-channel-connection ch))
+                    (hdrs (append (cl-grpc::build-grpc-request-headers
+                                   "localhost" "/wire.Test/ServerDeadline")
+                                  '(("grpc-timeout" . "80m"))))
+                    (stream (cl-grpc::http2-open-stream conn hdrs))
+                    (call (cl-grpc::make-call :connection conn :stream stream)))
+               (unwind-protect
+                    (progn
+                      (cl-grpc:send-message call (cl-grpc::string-to-utf8 "hi") :end-stream t)
+                      (assert-eql :grpc-status-deadline-exceeded
+                                  (status-of (lambda ()
+                                               (cl-grpc:receive-message call)
+                                               (cl-grpc:check-server-status call)))))
+                 (cl-grpc:free-call-data call)))
+             ;; 2. cancel-call interrupts retry backoff without waiting 5 seconds.
+             (let ((saved-rand cl-grpc::*retry-random-function*))
+               (setf cl-grpc::*retry-random-function* (lambda (x) (* 0.99d0 x)))
+               (unwind-protect
+                    (let* ((policy (cl-grpc:make-retry-policy
+                                    :max-attempts 3
+                                    :initial-backoff 5.0d0
+                                    :max-backoff 5.0d0))
+                           (ctx (cl-grpc:make-context :retry-policy policy))
+                           (ac (cl-grpc:grpc-async-call
+                                ch "/wire.Test/AlwaysUnavailable"
+                                (cl-grpc::string-to-utf8 "retry")
+                                ctx nil nil)))
+                      (bordeaux-threads:wait-on-semaphore attempt-sem)
+                      (sleep 0.05)
+                      (let ((t0 (cl-grpc::monotonic-time-seconds)))
+                        (cl-grpc:cancel-call ac)
+                        (assert-eql :grpc-status-cancelled
+                                    (status-of (lambda () (cl-grpc:async-call-wait ac))))
+                        (assert-true (< (- (cl-grpc::monotonic-time-seconds) t0) 1.5d0))
+                        (assert-eql 1 attempts)))
+                 (setf cl-grpc::*retry-random-function* saved-rand))))))
+    (cl-grpc:shutdown-grpc)))

@@ -115,7 +115,7 @@ failure instead of waiting for calls that will not come."
                            (let ((,port-var (car ,port-box)))
                              ,@body))
                        (setf ,completed-p t))
-                  (unless ,completed-p
+                  (when (and (not ,completed-p) (car ,server-box))
                     (cl-grpc:stop-grpc-server (car ,server-box)))
                   (bordeaux-threads:join-thread ,thread))))
          (cl-grpc:shutdown-grpc)))))
@@ -473,6 +473,8 @@ custom initial/trailing metadata (ASCII + -bin), and unhandled server error reco
          (let* ((num-concurrent 10)
                 (ready-sem (bordeaux-threads:make-semaphore))
                 (port-box (list nil))
+                (server-box (list nil))
+                (completed-p nil)
                 (server-thread
                   (bordeaux-threads:make-thread
                    (lambda ()
@@ -483,7 +485,8 @@ custom initial/trailing metadata (ASCII + -bin), and unhandled server error reco
                       :dispatch-requests
                       (lambda (methods server)
                         (unless (car port-box)
-                          (setf (car port-box) (cl-grpc:server-port server)))
+                          (setf (car port-box) (cl-grpc:server-port server)
+                                (car server-box) server))
                         (bordeaux-threads:signal-semaphore ready-sem)
                         (cl-grpc:dispatch-requests methods server :exit-count 1)))))))
            (unwind-protect
@@ -507,6 +510,9 @@ custom initial/trailing metadata (ASCII + -bin), and unhandled server error reco
                         (dolist (ct client-threads)
                           (bordeaux-threads:join-thread ct))
                         (dotimes (i num-concurrent)
-                          (assert-equal "prolonged Back" (aref results i)))))))
+                          (assert-equal "prolonged Back" (aref results i))))))
+                  (setf completed-p t))
+             (when (and (not completed-p) (car server-box))
+               (cl-grpc:stop-grpc-server (car server-box)))
              (bordeaux-threads:join-thread server-thread)))
       (cl-grpc:shutdown-grpc))))

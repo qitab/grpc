@@ -107,6 +107,12 @@
   (shutdown-p nil :type boolean)
   (close-watchers-p nil :type boolean))
 
+(defmethod print-object ((svc health-service) stream)
+  (print-unreadable-object (svc stream :type t :identity t)
+    (format stream "~D watcher~:P~:[~; SHUTDOWN~]"
+            (health-service-active-watchers svc)
+            (health-service-shutdown-p svc))))
+
 (defun make-health-service (&key (initial-status :serving)
                                  (max-watchers 8))
   "Creates a HEALTH-SERVICE. When INITIAL-STATUS is non-nil (default :SERVING),

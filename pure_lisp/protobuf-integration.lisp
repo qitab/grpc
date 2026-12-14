@@ -27,22 +27,38 @@
             cl-protobufs:*rpc-streaming-server-function*)
   (install-cl-protobufs-hooks))
 
+(defvar *qualified-method-name-cache-lock*
+  (bordeaux-threads:make-lock "cl-grpc-method-name-cache-lock"))
+
+(defvar *qualified-method-name-cache*
+  (make-hash-table :test #'eq)
+  "Bounded cache mapping cl-protobufs method-descriptor -> gRPC /pkg.Service/Method path.")
+
 (defun get-qualified-method-name (method)
   "Returns the gRPC path /package.Service/Method (or /Service/Method) for
 cl-protobufs method-descriptor METHOD."
-  (let* ((service-name (proto:proto-service-name method))
-         (rpc-name (proto:proto-name method))
-         (qualified-name (proto:proto-qualified-name method))
-         (dot-pos (position #\. qualified-name :from-end t))
-         (package-name (when (and dot-pos (plusp dot-pos))
-                         (subseq qualified-name 0 dot-pos))))
-    (if package-name
-        (concatenate 'string "/" package-name "." service-name "/" rpc-name)
-        (concatenate 'string "/" service-name "/" rpc-name))))
+  (or (bordeaux-threads:with-lock-held (*qualified-method-name-cache-lock*)
+        (gethash method *qualified-method-name-cache*))
+      (let* ((service-name (proto:proto-service-name method))
+             (rpc-name (proto:proto-name method))
+             (qualified-name (proto:proto-qualified-name method))
+             (dot-pos (position #\. qualified-name :from-end t))
+             (path (if (and dot-pos (plusp dot-pos))
+                       (concatenate 'string "/"
+                                    (subseq qualified-name 0 dot-pos)
+                                    "." service-name "/" rpc-name)
+                       (concatenate 'string "/" service-name "/" rpc-name))))
+        (bordeaux-threads:with-lock-held (*qualified-method-name-cache-lock*)
+          (when (< (hash-table-count *qualified-method-name-cache*) 4096)
+            (setf (gethash method *qualified-method-name-cache*) path)))
+        path)))
 
 (defgeneric start-call (channel method request response &key callback timeout metadata compression)
   (:documentation
-   "Starts a gRPC call over CHANNEL for cl-protobufs METHOD with REQUEST."))
+   "Starts a gRPC call over CHANNEL for cl-protobufs METHOD with REQUEST.
+TIMEOUT is in seconds (negative or NIL for no deadline); METADATA is a list of
+(key value) pairs; COMPRESSION is NIL, :IDENTITY, or :GZIP; CALLBACK runs
+asynchronously and returns an ASYNC-CALL. RESPONSE must be NIL."))
 
 (defmethod start-call (channel method request response &key callback (timeout -1) metadata compression)
   (assert (not response) nil "RESPONSE arg not supported.")
@@ -183,7 +199,6 @@ cl-protobufs method-descriptor METHOD."
                                      :server-streaming-p (proto:proto-output-streaming-p method)))
          (pcall (make-client-proto-call
                  :lock (call-lock base-call)
-                 :channel (call-channel base-call)
                  :connection (call-connection base-call)
                  :stream (call-stream base-call)
                  :stream-generation (call-stream-generation base-call)
@@ -261,12 +276,16 @@ cl-protobufs method-descriptor METHOD."
                               idle-timeout
                               (write-timeout *write-timeout*))
   "Starts a pure-Lisp gRPC server for cl-protobufs service SERVICE-NAME on ADDRESS.
-INTERCEPTORS is an optional list of SERVER-INTERCEPTOR structs or unary
-interceptor functions. EXTRA-METHODS is an optional list of additional
+SERVER-CREDS, COMPRESSION, NUM-THREADS, NUM-ACCEPTORS, THREAD-POOL,
+DISPATCH-REQUESTS, KEEPALIVE-*, IDLE-TIMEOUT, and WRITE-TIMEOUT are forwarded to
+RUN-GRPC-SERVER. INTERCEPTORS is an optional list of SERVER-INTERCEPTOR structs
+or unary interceptor functions. EXTRA-METHODS is an optional list of additional
 METHOD-DETAILS (for example from HEALTH-SERVICE-METHODS or
 REFLECTION-SERVICE-METHODS)."
   (let* ((service (proto:find-service-descriptor service-name))
          (method-details-list nil))
+    (unless service
+      (error "Unknown cl-protobufs service: ~S" service-name))
     (dolist (method (proto:proto-methods service))
       (let ((istream-p (proto:proto-input-streaming-p method))
             (ostream-p (proto:proto-output-streaming-p method))
@@ -317,37 +336,36 @@ REFLECTION-SERVICE-METHODS)."
                            (call-trailing-metadata pcall)
                            (call-stream pcall) nil
                            (call-call-cleaned-up-p pcall) t)))))
-          (push
-           (make-method-details
-            :name (get-qualified-method-name m)
-            :serializer #'proto:serialize-to-bytes
-            :deserializer (lambda (bytes)
-                            (proto:deserialize-from-bytes
-                             (proto:proto-input-type m)
-                             bytes))
-            :action
-            (if istream-p
-                (lambda (call)
-                  (let ((pcall (wrap-server-call call)))
-                    (unwind-protect
-                         ;; Handler threads do not inherit dynamic bindings,
-                         ;; and the generated server-side stream helpers must
-                         ;; reach this backend even if another one owns the
-                         ;; global cl-protobufs hooks.
-                         (with-cl-protobufs-rpc
-                           (let ((*current-call* pcall))
-                             (funcall (proto:proto-server-stub m) pcall)))
-                      (finish-wrapped-call call pcall))))
-                (lambda (message call)
-                  (let ((pcall (wrap-server-call call)))
-                    (unwind-protect
-                         (with-cl-protobufs-rpc
-                           (let ((*current-call* pcall))
-                             (funcall (proto:proto-server-stub m) message pcall)))
-                      (finish-wrapped-call call pcall)))))
-            :input-streaming-p istream-p
-            :output-streaming-p ostream-p)
-           method-details-list))))
+          (flet ((invoke-wrapped (call fn)
+                   (let ((pcall (wrap-server-call call)))
+                     (unwind-protect
+                          ;; Handler threads do not inherit dynamic bindings,
+                          ;; and the generated server-side stream helpers must
+                          ;; reach this backend even if another one owns the
+                          ;; global cl-protobufs hooks.
+                          (with-cl-protobufs-rpc
+                            (let ((*current-call* pcall))
+                              (funcall fn pcall)))
+                       (finish-wrapped-call call pcall)))))
+            (push
+             (make-method-details
+              :name (get-qualified-method-name m)
+              :serializer #'proto:serialize-to-bytes
+              :deserializer (lambda (bytes)
+                              (proto:deserialize-from-bytes
+                               (proto:proto-input-type m)
+                               bytes))
+              :action
+              (if istream-p
+                  (lambda (call)
+                    (invoke-wrapped call (lambda (pcall)
+                                           (funcall (proto:proto-server-stub m) pcall))))
+                  (lambda (message call)
+                    (invoke-wrapped call (lambda (pcall)
+                                           (funcall (proto:proto-server-stub m) message pcall)))))
+              :input-streaming-p istream-p
+              :output-streaming-p ostream-p)
+             method-details-list)))))
     (run-grpc-server address (if extra-methods
                                  (append method-details-list extra-methods)
                                  method-details-list)

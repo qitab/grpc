@@ -64,12 +64,21 @@
    #:gzip-compress
    #:gzip-decompress
    #:gzip-error
+   #:gzip-error-message
    #:gzip-size-limit-error
+   #:gzip-error-limit
 
    ;; Client calls & streaming
+   #:call
+   #:call-p
+   #:call-method-name
    #:grpc-call
    #:grpc-async-call
    #:start-grpc-call
+   #:send-message
+   #:receive-message
+   #:client-close
+   #:free-call-data
    #:async-call
    #:async-call-p
    #:async-call-ready-p
@@ -183,6 +192,7 @@
    #:grpc-server
    #:grpc-server-p
    #:server-port
+   #:start-grpc-server-instance
    #:stop-grpc-server
    #:run-grpc-server
    #:run-grpc-proto-server
@@ -235,8 +245,11 @@
    #:call-error-status-message
    #:call-error-status-details
    #:http2-error
+   #:http2-error-code
+   #:http2-error-message
    #:http2-protocol-error
    #:http2-stream-error
+   #:http2-stream-error-id
 
    ;; Configuration
    #:*max-receive-message-size*

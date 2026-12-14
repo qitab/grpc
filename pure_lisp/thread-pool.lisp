@@ -33,6 +33,16 @@
   (next-thread-id 0 :type fixnum)
   (shutdown-p nil :type boolean))
 
+(defmethod print-object ((pool thread-pool) stream)
+  (print-unreadable-object (pool stream :type t :identity t)
+    (format stream "~S ~D/~D threads, ~D active, ~D pending~:[~; SHUTDOWN~]"
+            (thread-pool-name pool)
+            (thread-pool-num-threads pool)
+            (thread-pool-max-threads pool)
+            (thread-pool-active-tasks pool)
+            (thread-pool-pending-tasks pool)
+            (thread-pool-shutdown-p pool))))
+
 (defun %enqueue-task (pool task-fn)
   "Appends TASK-FN to the tail of POOL's task queue. Caller holds POOL's lock."
   (let ((cell (list task-fn)))

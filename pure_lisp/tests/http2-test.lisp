@@ -2221,3 +2221,269 @@ without premature RST_STREAM."
         (cl-grpc:grpc-call-error (e) (setf prop-caught e)))
       (assert-true prop-caught)
       (assert-eql :grpc-status-deadline-exceeded (cl-grpc:call-error prop-caught)))))
+
+(deftest test-non-ok-trailers-after-partial-data (http2-suite)
+  "Verify non-OK server trailers arriving after a partial gRPC DATA frame report
+the server's real gRPC status and status-details instead of INTERNAL truncation,
+for both grpc-framing-p T and raw-stream NIL paths."
+  (let* ((details (cl-grpc:make-status-details :code 14 :message "backend down"))
+         (details-b64 (cl-grpc::base64-encode
+                       (cl-grpc:encode-status-details details) :pad nil)))
+    (dolist (framing-p '(t nil))
+      (call-with-pipe-connections
+       (lambda (conn stream)
+         (cl-grpc::http2-send-headers conn stream *response-headers*)
+         ;; Send 5-byte gRPC header claiming 100 bytes + only 3 bytes, then non-OK trailers.
+         (cl-grpc::http2-send-data
+          conn stream
+          (make-array 8 :element-type 'cl-grpc::octet
+                        :initial-contents '(0 0 0 0 100 1 2 3)))
+         (cl-grpc::http2-send-headers
+          conn stream
+          (list (cons "grpc-status" "14")
+                (cons "grpc-message" "backend down")
+                (cons "grpc-status-details-bin" details-b64))
+          :end-stream t))
+       (lambda (client-conn server-conn)
+         (declare (ignore server-conn))
+         (let* ((stream (cl-grpc::http2-open-stream
+                         client-conn *request-headers*
+                         :end-stream t
+                         :grpc-framing-p framing-p))
+                (call (cl-grpc::make-call :connection client-conn :stream stream))
+                (got-status nil)
+                (got-msg nil)
+                (got-details nil))
+           (assert-false (cl-grpc:receive-message call))
+           (handler-case (cl-grpc:check-server-status call)
+             (cl-grpc:grpc-call-error (c)
+               (setf got-status (cl-grpc:call-error c)
+                     got-msg (cl-grpc:call-error-status-message c)
+                     got-details (cl-grpc:call-error-status-details c))))
+           (assert-eql :grpc-status-unavailable got-status)
+           (assert-equal "backend down" got-msg)
+           (assert-true (cl-grpc:status-details-p got-details))
+           (assert-equal "backend down" (cl-grpc:status-details-message got-details))))))))
+
+(deftest test-no-frames-emitted-after-local-rst-stream (http2-suite)
+  "Verify RFC 7540 Section 5.1 ordering: once a stream is locally reset,
+subsequent HEADERS/DATA/unary writes signal GRPC-CALL-ERROR and emit zero frames
+after the RST_STREAM on the wire."
+  (multiple-value-bind (c-tr s-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((conn (cl-grpc::%make-http2-connection :transport c-tr :role :client)))
+      (unwind-protect
+           (let ((stream (cl-grpc::%acquire-http2-stream-locked
+                          conn 1 *request-headers* t :identity nil nil nil 65535)))
+             (setf (gethash 1 (cl-grpc::http2-connection-streams conn)) stream)
+             (cl-grpc::%reset-stream conn 1 cl-grpc::+h2-error-cancel+)
+             (assert-eql :grpc-status-cancelled
+                         (status-of
+                          (lambda ()
+                            (cl-grpc::http2-send-headers conn stream *response-headers*))))
+             (assert-eql :grpc-status-cancelled
+                         (status-of
+                          (lambda ()
+                            (cl-grpc::http2-send-data
+                             conn stream (cl-grpc::string-to-utf8 "late") :end-stream t))))
+             (assert-eql :grpc-status-cancelled
+                         (status-of
+                          (lambda ()
+                            (cl-grpc::http2-send-grpc-unary-response
+                             conn stream *response-headers*
+                             (cl-grpc::string-to-utf8 "late")
+                             '(("grpc-status" . "0"))))))
+             ;; Wire must contain only the single 13-byte RST_STREAM frame (type 3).
+             (cl-grpc:transport-close c-tr)
+             (let* ((chunks (cl-grpc::pipe-endpoint-chunks
+                             (cl-grpc::pipe-transport-read-end s-tr)))
+                    (wire (cl-grpc::concatenate-byte-vectors chunks)))
+               (assert-eql 13 (length wire))
+               (assert-eql cl-grpc::+h2-frame-rst-stream+ (aref wire 3))
+               (assert-eql 1 (cl-grpc::read-u31-be wire 5))))
+        (cl-grpc:transport-close c-tr)
+        (cl-grpc:transport-close s-tr)))))
+
+(deftest test-streaming-gzip-and-empty-compressed-rejected (http2-suite)
+  "Verify multi-message gzip framing round-trips cleanly and a compressed flag
+with 0-byte payload fails cleanly with INTERNAL."
+  (let ((mbuf (cl-grpc::make-grpc-message-buffer))
+        (msgs (list (cl-grpc::string-to-utf8 "first compressed chunk 11111111")
+                    (cl-grpc::make-octet-vector 0)
+                    (cl-grpc::string-to-utf8 "third compressed chunk 33333333"))))
+    (dolist (m msgs)
+      (cl-grpc::grpc-buffer-append
+       mbuf (cl-grpc::grpc-encode-message m :compression :gzip)))
+    (let ((decoded nil))
+      (loop
+        (multiple-value-bind (m ok)
+            (cl-grpc::grpc-buffer-try-read-message mbuf :encoding :gzip)
+          (unless ok (return))
+          (push m decoded)))
+      (setf decoded (nreverse decoded))
+      (assert-eql 3 (length decoded))
+      (loop for expected in msgs
+            for actual in decoded
+            do (assert-equalp expected actual))))
+  ;; Compressed flag = 1 with 0-byte payload is invalid gzip -> INTERNAL
+  (let ((mbuf (cl-grpc::make-grpc-message-buffer)))
+    (cl-grpc::grpc-buffer-append
+     mbuf (make-array 5 :element-type 'cl-grpc::octet :initial-contents '(1 0 0 0 0)))
+    (assert-eql :grpc-status-internal
+                (status-of
+                 (lambda ()
+                   (cl-grpc::grpc-buffer-try-read-message mbuf :encoding :gzip))))))
+
+(defclass %write-timeout-spy-transport (cl-grpc:transport)
+  ((inner :initarg :inner :reader %wts-inner)
+   (seen-timeouts :initform nil :accessor %wts-seen-timeouts)
+   (fail-writes-p :initform nil :accessor %wts-fail-writes-p)))
+
+(defmethod cl-grpc:transport-open-p ((tr %write-timeout-spy-transport))
+  (cl-grpc:transport-open-p (%wts-inner tr)))
+
+(defmethod cl-grpc:transport-peer-address ((tr %write-timeout-spy-transport))
+  (cl-grpc:transport-peer-address (%wts-inner tr)))
+
+(defmethod cl-grpc:transport-close ((tr %write-timeout-spy-transport))
+  (cl-grpc:transport-close (%wts-inner tr)))
+
+(defmethod cl-grpc:transport-read-exact ((tr %write-timeout-spy-transport) buffer
+                                         &key (start 0) (end (length buffer)) timeout)
+  (cl-grpc:transport-read-exact (%wts-inner tr) buffer
+                                :start start :end end :timeout timeout))
+
+(defmethod cl-grpc:transport-write-all ((tr %write-timeout-spy-transport) buffer
+                                        &key (start 0) (end (length buffer)) timeout)
+  (push timeout (%wts-seen-timeouts tr))
+  (when (%wts-fail-writes-p tr)
+    (error 'cl-grpc:transport-timeout))
+  (cl-grpc:transport-write-all (%wts-inner tr) buffer
+                               :start start :end end :timeout timeout))
+
+(deftest test-http2-connection-write-timeout (http2-suite)
+  "Verify http2-connection :WRITE-TIMEOUT propagates to transport-write-all and
+surfaces TRANSPORT-TIMEOUT when writes stall."
+  (multiple-value-bind (c-tr s-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((spy (make-instance '%write-timeout-spy-transport :inner c-tr))
+          (client-conn nil)
+          (server-conn nil))
+      (unwind-protect
+           (let ((srv-thread
+                   (bordeaux-threads:make-thread
+                    (lambda ()
+                      (setf server-conn
+                            (cl-grpc::start-http2-server-connection
+                             s-tr (lambda (c s) (declare (ignore c s)))))))))
+             (setf client-conn (cl-grpc::start-http2-client-connection
+                                spy :write-timeout 1.25d0))
+             (bordeaux-threads:join-thread srv-thread)
+             (cl-grpc::http2-send-ping
+              client-conn (make-array 8 :element-type 'cl-grpc::octet :initial-element 5))
+             (assert-true (member 1.25d0 (%wts-seen-timeouts spy) :test #'eql))
+             (setf (%wts-fail-writes-p spy) t)
+             (assert-eql :grpc-status-unavailable
+                         (status-of
+                          (lambda ()
+                            (cl-grpc::http2-send-ping
+                             client-conn
+                             (make-array 8 :element-type 'cl-grpc::octet :initial-element 6)))))
+             (assert-true (cl-grpc::http2-connection-closed-p client-conn))
+             (assert-true (typep (cl-grpc::http2-connection-close-error client-conn)
+                                 'cl-grpc:transport-timeout)))
+        (when client-conn
+          (cl-grpc::close-http2-connection client-conn :send-goaway-p nil :wait-p t))
+        (when server-conn
+          (cl-grpc::close-http2-connection server-conn :send-goaway-p nil :wait-p t))))))
+
+(deftest test-stream-reset-write-suppression-with-async-ctrl-writer (http2-suite)
+  "Verify stream-reset write suppression when the async control writer is enabled:
+1) http2-send-headers, empty-data http2-send-data, and http2-send-grpc-unary-response
+   drain and flush the queued RST_STREAM on abort without emitting stream frames;
+2) queued async error :headers entries carry the stream struct (without retiring it)
+   and are skipped both at enqueue time and under write-lock if the stream is aborted."
+  (multiple-value-bind (c-tr s-tr) (cl-grpc::make-pipe-transport-pair)
+    (let ((conn (cl-grpc::%make-http2-connection :transport c-tr :role :server)))
+      (setf (cl-grpc::http2-connection-ctrl-writer-started-p conn) t)
+      (flet ((register-stream (id)
+               (let ((stream (cl-grpc::%acquire-http2-stream-locked
+                              conn id *request-headers* t :identity nil nil t 65535)))
+                 (setf (gethash id (cl-grpc::http2-connection-streams conn)) stream)
+                 stream))
+             (drain-and-flush ()
+               (bordeaux-threads:with-lock-held ((cl-grpc::http2-connection-write-lock conn))
+                 (when (cl-grpc::%h2-drain-ctrl-locked conn)
+                   (cl-grpc::%h2-flush-write-buf-locked conn)))))
+        (unwind-protect
+             (let ((s1 (register-stream 1))
+                   (s3 (register-stream 3))
+                   (s5 (register-stream 5))
+                   (s7 (register-stream 7))
+                   (s9 (register-stream 9)))
+               ;; 1. http2-send-headers flushes pending RST_STREAM on abort.
+               (cl-grpc::%reset-stream conn 1 cl-grpc::+h2-error-cancel+)
+               (assert-true (cl-grpc::http2-connection-ctrl-pending-p conn))
+               (assert-eql :grpc-status-cancelled
+                           (status-of
+                            (lambda ()
+                              (cl-grpc::http2-send-headers conn s1 *response-headers*))))
+               (assert-false (cl-grpc::http2-connection-ctrl-pending-p conn))
+               ;; 2. Empty END_STREAM http2-send-data flushes pending RST_STREAM on abort.
+               (cl-grpc::%reset-stream conn 3 cl-grpc::+h2-error-cancel+)
+               (assert-true (cl-grpc::http2-connection-ctrl-pending-p conn))
+               (assert-eql :grpc-status-cancelled
+                           (status-of
+                            (lambda ()
+                              (cl-grpc::http2-send-data
+                               conn s3 (cl-grpc::make-octet-vector 0) :end-stream t))))
+               (assert-false (cl-grpc::http2-connection-ctrl-pending-p conn))
+               ;; 3. http2-send-grpc-unary-response flushes pending RST_STREAM on abort.
+               (cl-grpc::%reset-stream conn 5 cl-grpc::+h2-error-cancel+)
+               (assert-true (cl-grpc::http2-connection-ctrl-pending-p conn))
+               (assert-eql :grpc-status-cancelled
+                           (status-of
+                            (lambda ()
+                              (cl-grpc::http2-send-grpc-unary-response
+                               conn s5 *response-headers*
+                               (cl-grpc::string-to-utf8 "late")
+                               '(("grpc-status" . "0"))))))
+               (assert-false (cl-grpc::http2-connection-ctrl-pending-p conn))
+               ;; 4. Queued async error :headers suppressed under write-lock if stream
+               ;;    is aborted after enqueue (and stream is not retired while queued).
+               (let ((call7 (cl-grpc::make-call
+                             :connection conn :stream s7
+                             :stream-generation (cl-grpc::http2-stream-generation s7)
+                             :is-server-call t)))
+                 (cl-grpc::%reject-server-call-trailers-only-async
+                  call7 :grpc-status-unavailable "Server is shutting down")
+                 (assert-true (cl-grpc::http2-connection-ctrl-pending-p conn))
+                 (assert-false (cl-grpc::http2-connection-retiring-streams conn))
+                 (cl-grpc::%fail-stream-locally conn s7 cl-grpc::+h2-error-cancel+)
+                 (cl-grpc::%http2-enqueue-rst-stream conn 7 cl-grpc::+h2-error-cancel+)
+                 (drain-and-flush))
+               ;; 5. Already-aborted stream skips enqueueing async error :headers altogether.
+               (cl-grpc::%reset-stream conn 9 cl-grpc::+h2-error-cancel+)
+               (let ((call9 (cl-grpc::make-call
+                             :connection conn :stream s9
+                             :stream-generation (cl-grpc::http2-stream-generation s9)
+                             :is-server-call t)))
+                 (cl-grpc::%reject-server-call-trailers-only-async
+                  call9 :grpc-status-unavailable "Server is shutting down")
+                 (assert-false (cl-grpc::call-server-send-status-p call9))
+                 (drain-and-flush))
+               ;; Wire must contain strictly the 5 13-byte RST_STREAM frames (streams 1,3,5,7,9).
+               (cl-grpc:transport-close c-tr)
+               (let* ((chunks (cl-grpc::pipe-endpoint-chunks
+                               (cl-grpc::pipe-transport-read-end s-tr)))
+                      (wire (cl-grpc::concatenate-byte-vectors chunks))
+                      (seen-ids nil))
+                 (assert-eql (* 5 13) (length wire))
+                 (dotimes (i 5)
+                   (let ((off (* i 13)))
+                     (assert-eql 4 (logior (ash (aref wire off) 16)
+                                           (ash (aref wire (+ off 1)) 8)
+                                           (aref wire (+ off 2))))
+                     (assert-eql cl-grpc::+h2-frame-rst-stream+ (aref wire (+ off 3)))
+                     (push (cl-grpc::read-u31-be wire (+ off 5)) seen-ids)))
+                 (assert-equal '(1 3 5 7 9) (nreverse seen-ids))))
+          (cl-grpc:transport-close c-tr)
+          (cl-grpc:transport-close s-tr))))))

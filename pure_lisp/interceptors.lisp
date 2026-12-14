@@ -11,8 +11,12 @@
 
 ;;; Context Metadata Helpers
 
+(defun %metadata-entry-key-string (entry)
+  (let ((k (car entry)))
+    (if (stringp k) k (string k))))
+
 (defun %metadata-entry-key (entry)
-  (string-downcase (string (car entry))))
+  (string-downcase (%metadata-entry-key-string entry)))
 
 (defun %metadata-entry-value (entry)
   (if (consp (cdr entry)) (cadr entry) (cdr entry)))
@@ -21,18 +25,18 @@
   "Returns the first metadata value matching KEY (case-insensitive) in CONTEXT,
 or NIL if CONTEXT is NIL or KEY is absent."
   (when context
-    (let ((target (string-downcase (string key))))
+    (let ((target (if (stringp key) key (string key))))
       (dolist (entry (context-metadata context))
-        (when (string= (%metadata-entry-key entry) target)
+        (when (string-equal (%metadata-entry-key-string entry) target)
           (return-from context-metadata-value (%metadata-entry-value entry))))))
   nil)
 
 (defun context-metadata-values (context key)
   "Returns a list of all metadata values matching KEY (case-insensitive) in CONTEXT."
   (when context
-    (let ((target (string-downcase (string key))))
+    (let ((target (if (stringp key) key (string key))))
       (loop for entry in (context-metadata context)
-            when (string= (%metadata-entry-key entry) target)
+            when (string-equal (%metadata-entry-key-string entry) target)
               collect (%metadata-entry-value entry)))))
 
 (defun %merge-metadata-precedence (override-md base-md)
@@ -42,6 +46,14 @@ so authoritative entries cannot be shadowed by earlier headers."
   (cond
     ((null override-md) base-md)
     ((null base-md) override-md)
+    ((null (nthcdr 8 override-md))
+     ;; Fast zero-allocation linear scan for small override lists (typical CallCredentials).
+     (append override-md
+             (loop for entry in base-md
+                   for bkey = (%metadata-entry-key-string entry)
+                   unless (loop for o in override-md
+                                thereis (string-equal (%metadata-entry-key-string o) bkey))
+                     collect entry)))
     (t
      (let ((override-keys (make-hash-table :test #'equal)))
        (dolist (entry override-md)
@@ -52,11 +64,11 @@ so authoritative entries cannot be shadowed by earlier headers."
                        collect entry))))))
 
 (defun context-with-metadata (context metadata &key (merge t))
-  "Returns a fresh CONTEXT preserving deadline, compression, call-credentials,
-and retry-policy from CONTEXT (or defaults if CONTEXT is NIL). When MERGE is
-true, prepends METADATA ahead of existing metadata so newer entries win in
-CONTEXT-METADATA-VALUE while preserving multi-value headers; when MERGE is NIL,
-replaces existing metadata."
+  "Returns a fresh CONTEXT preserving deadline, compression, propagate,
+call-credentials, and retry-policy from CONTEXT (or defaults if CONTEXT is NIL).
+When MERGE is true, prepends METADATA ahead of existing metadata so newer
+entries win in CONTEXT-METADATA-VALUE while preserving multi-value headers;
+when MERGE is NIL, replaces existing metadata."
   (let ((new-md (if (and merge context)
                     (append metadata (context-metadata context))
                     metadata)))
@@ -212,7 +224,7 @@ value is negative/malformed/out-of-range, or a non-negative double-float delay
 in seconds."
   (flet ((collect-pushback (md)
            (loop for entry in md
-                 when (string= (%metadata-entry-key entry) "grpc-retry-pushback-ms")
+                 when (string-equal (%metadata-entry-key-string entry) "grpc-retry-pushback-ms")
                    collect (%metadata-entry-value entry))))
     (let ((matches (or (collect-pushback trailing-metadata)
                        (collect-pushback response-metadata))))
@@ -251,8 +263,8 @@ REMAINING-TIMEOUT when non-nil, and adds grpc-previous-rpc-attempts on retries."
   (let* ((base-md (when base-context (context-metadata base-context)))
          (md (if (> attempt 1)
                  (append (remove "grpc-previous-rpc-attempts" base-md
-                                 :key #'%metadata-entry-key
-                                 :test #'string=)
+                                 :key #'%metadata-entry-key-string
+                                 :test #'string-equal)
                          (list (list "grpc-previous-rpc-attempts"
                                      (write-to-string (1- attempt)))))
                  base-md))

@@ -77,11 +77,19 @@
 
 (defstruct (http2-frame (:constructor make-http2-frame
                             (&key type (flags 0) (stream-id 0)
-                                  (payload (make-octet-vector 0)))))
+                                  (payload *empty-octet-vector*))))
   (type 0 :type octet)
   (flags 0 :type octet)
   (stream-id 0 :type (unsigned-byte 31))
-  (payload (make-octet-vector 0) :type octet-vector))
+  (payload *empty-octet-vector* :type octet-vector))
+
+(defmethod print-object ((frame http2-frame) stream)
+  (print-unreadable-object (frame stream :type t :identity t)
+    (format stream "type=~D flags=#x~2,'0X stream=~D (~D byte~:P)"
+            (http2-frame-type frame)
+            (http2-frame-flags frame)
+            (http2-frame-stream-id frame)
+            (length (http2-frame-payload frame)))))
 
 (defun encode-http2-frame (type flags stream-id payload)
   "Encodes a single HTTP/2 frame (9-byte header + PAYLOAD) into an octet-vector."
@@ -177,6 +185,15 @@
   ;; or its connection closes before completion (guarded by LOCK).
   (cancel-listeners nil :type list))
 
+(defmethod print-object ((s http2-stream) stream)
+  (print-unreadable-object (s stream :type t :identity t)
+    (format stream "id=~D~:[~; end-sent~]~:[~; end-recv~]~@[ rst=~D~]~:[~; closed~]"
+            (http2-stream-id s)
+            (http2-stream-end-stream-sent-p s)
+            (http2-stream-end-stream-received-p s)
+            (http2-stream-rst-error-code s)
+            (not (null (http2-stream-closed-error s))))))
+
 (defstruct (http2-connection (:constructor %make-http2-connection))
   "Full-duplex multiplexed HTTP/2 connection over a pluggable TRANSPORT."
   (transport nil)
@@ -267,6 +284,28 @@
   (on-close nil :type (or null function))
   (reader-thread nil))
 
+(defmethod print-object ((conn http2-connection) stream)
+  (print-unreadable-object (conn stream :type t :identity t)
+    (let* ((tr (http2-connection-transport conn))
+           (peer (when tr (ignore-errors (transport-peer-address tr)))))
+      (format stream "~S~@[ ~S~] ~A"
+              (http2-connection-role conn)
+              peer
+              (cond
+                ((http2-connection-closed-p conn) "closed")
+                ((http2-connection-goaway-received-p conn) "goaway-received")
+                ((http2-connection-goaway-sent-p conn) "goaway-sent")
+                (t "open"))))))
+
+(defun %deadline-wait-timeout (deadline)
+  "Returns NIL when DEADLINE is NIL, :EXPIRED if DEADLINE has passed, or a
+positive condvar wait timeout in seconds (at least 0.001d0)."
+  (when deadline
+    (let ((rem (- deadline (monotonic-time-seconds))))
+      (if (<= rem 0.0d0)
+          :expired
+          (max 0.001d0 rem)))))
+
 ;;; Stream Cancellation Listener Helpers
 
 (defun http2-stream-add-cancel-listener (stream fn &optional expected-generation)
@@ -313,6 +352,18 @@ and send-window waits immediately on local or parent cancellation."
   (lock (bordeaux-threads:make-lock "cl-grpc-cancel-token-lock"))
   (cancelled-p nil :type boolean)
   (wakers nil :type list))
+
+(defmethod print-object ((token %cancel-token) stream)
+  (print-unreadable-object (token stream :type t :identity t)
+    (format stream "~A"
+            (if (%cancel-token-cancelled-p token) "cancelled" "active"))))
+
+(defun %check-cancel-token (cancel-token)
+  "Signals GRPC-CALL-ERROR (:GRPC-STATUS-CANCELLED) if CANCEL-TOKEN is cancelled."
+  (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
+    (error 'grpc-call-error
+           :call-error :grpc-status-cancelled
+           :status-message "Call cancelled")))
 
 (defun %cancel-token-cancel (token)
   "Marks TOKEN cancelled and invokes all registered wake thunks once."
@@ -459,27 +510,30 @@ Caller holds CONN's write-lock."
          (needed (+ 9 frame-len))
          (flag-byte (if compressed-p 1 0))
          (wbuf (http2-connection-write-buf conn))
-         (cap (length wbuf)))
+         (cap (length wbuf))
+         (fits-p (<= needed cap)))
     (declare (type octet-vector wbuf) (type fixnum frame-len needed flag-byte cap))
-    (if (<= needed cap)
-        (progn
-          (when (> (+ (http2-connection-write-pos conn) needed) cap)
-            (%h2-flush-write-buf-locked conn))
-          (%h2-append-frame-header-locked conn frame-len +h2-frame-data+ flags stream-id)
-          (let ((wpos (http2-connection-write-pos conn))
-                (cur wire-start))
-            (declare (type fixnum wpos cur))
-            ;; Emit any part of the 5-byte gRPC prefix covered by [wire-start..wire-end).
-            (loop while (and (< cur 5) (< cur wire-end))
-                  do (setf (aref wbuf wpos)
-                           (ecase cur
-                             (0 flag-byte)
-                             (1 (ldb (byte 8 24) msg-len))
-                             (2 (ldb (byte 8 16) msg-len))
-                             (3 (ldb (byte 8 8) msg-len))
-                             (4 (ldb (byte 8 0) msg-len))))
-                     (incf wpos)
-                     (incf cur))
+    (if fits-p
+        (when (> (+ (http2-connection-write-pos conn) needed) cap)
+          (%h2-flush-write-buf-locked conn))
+        (%h2-flush-write-buf-locked conn))
+    (%h2-append-frame-header-locked conn frame-len +h2-frame-data+ flags stream-id)
+    (let ((wpos (http2-connection-write-pos conn))
+          (cur wire-start))
+      (declare (type fixnum wpos cur))
+      ;; Emit any part of the 5-byte gRPC prefix covered by [wire-start..wire-end).
+      (loop while (and (< cur 5) (< cur wire-end))
+            do (setf (aref wbuf wpos)
+                     (ecase cur
+                       (0 flag-byte)
+                       (1 (ldb (byte 8 24) msg-len))
+                       (2 (ldb (byte 8 16) msg-len))
+                       (3 (ldb (byte 8 8) msg-len))
+                       (4 (ldb (byte 8 0) msg-len))))
+               (incf wpos)
+               (incf cur))
+      (if fits-p
+          (progn
             (when (< cur wire-end)
               (let ((pstart (- cur 5))
                     (plen (- wire-end cur)))
@@ -487,25 +541,10 @@ Caller holds CONN's write-lock."
                 (replace wbuf payload :start1 wpos :end1 (+ wpos plen)
                                       :start2 pstart :end2 (+ pstart plen))
                 (incf wpos plen)))
-            (setf (http2-connection-write-pos conn) wpos)))
-        ;; Frame larger than write-buf (peer advertised > 68 KiB max-frame-size):
-        ;; write header + any prefix bytes through write-buf, then payload zero-copy.
-        (progn
-          (%h2-flush-write-buf-locked conn)
-          (%h2-append-frame-header-locked conn frame-len +h2-frame-data+ flags stream-id)
-          (let ((wpos (http2-connection-write-pos conn))
-                (cur wire-start))
-            (declare (type fixnum wpos cur))
-            (loop while (and (< cur 5) (< cur wire-end))
-                  do (setf (aref wbuf wpos)
-                           (ecase cur
-                             (0 flag-byte)
-                             (1 (ldb (byte 8 24) msg-len))
-                             (2 (ldb (byte 8 16) msg-len))
-                             (3 (ldb (byte 8 8) msg-len))
-                             (4 (ldb (byte 8 0) msg-len))))
-                     (incf wpos)
-                     (incf cur))
+            (setf (http2-connection-write-pos conn) wpos))
+          ;; Frame larger than write-buf (peer advertised > 68 KiB max-frame-size):
+          ;; flush header + prefix bytes, then write payload zero-copy.
+          (progn
             (setf (http2-connection-write-pos conn) wpos)
             (%h2-flush-write-buf-locked conn)
             (when (< cur wire-end)
@@ -630,10 +669,19 @@ acquiring write-lock so flow-control credits are never dropped on queue overflow
     (%http2-enqueue-ctrl conn (cons (if ack :ping-ack :ping) payload)
                          :force-p force-p)))
 
-(defun %http2-enqueue-headers (conn stream-id headers &key (end-stream nil))
+(declaim (inline %stream-aborted-p))
+(defun %stream-aborted-p (stream)
+  (or (http2-stream-rst-error-code stream)
+      (http2-stream-closed-error stream)))
+
+(defun %http2-enqueue-headers (conn stream-id headers &key (end-stream nil) (stream nil))
   "Enqueues a HEADERS frame without acquiring write-lock (for error responses
-sent from the reader thread)."
-  (%http2-enqueue-ctrl conn (list :headers stream-id (not (null end-stream)) headers)))
+sent from the reader thread or pool-shutdown rejection). When STREAM is
+supplied, skips enqueueing if STREAM is already aborted and carries STREAM so
+%H2-DRAIN-CTRL-LOCKED skips emitting if STREAM is aborted before flush."
+  (when (and stream (%stream-aborted-p stream))
+    (return-from %http2-enqueue-headers nil))
+  (%http2-enqueue-ctrl conn (list :headers stream-id (not (null end-stream)) headers stream)))
 
 (defun %h2-append-window-update-chunked-locked (conn stream-id increment)
   "Appends one or more WINDOW_UPDATE frames for STREAM-ID covering INCREMENT."
@@ -699,26 +747,38 @@ any frame bytes were appended."
          (%h2-append-goaway-locked conn (second entry) (third entry) (fourth entry))
          (setf wrote-p t))
         (:headers
-         (%h2-append-headers-raw-locked conn (second entry) (fourth entry) (third entry))
-         (setf wrote-p t))))
+         (let ((stream (fifth entry)))
+           (unless (and stream (%stream-aborted-p stream))
+             (%h2-append-headers-raw-locked conn (second entry) (fourth entry) (third entry))
+             (setf wrote-p t))))))
     wrote-p))
 
 (defun %http2-wait-ctrl-drain (conn timeout-sec)
   "Waits up to TIMEOUT-SEC for CONN's control writer to finish flushing pending
 control frames (used after queuing protocol-error GOAWAY before closing)."
-  (let ((deadline (+ (monotonic-time-seconds) (float timeout-sec 1.0d0))))
+  (let ((deadline (%timeout-to-deadline timeout-sec)))
     (bordeaux-threads:with-lock-held ((http2-connection-ctrl-lock conn))
       (loop
         (when (or (http2-connection-closed-p conn)
                   (and (not (http2-connection-ctrl-pending-p conn))
                        (not (http2-connection-ctrl-flushing-p conn))))
           (return t))
-        (let ((rem (- deadline (monotonic-time-seconds))))
-          (when (<= rem 0.0d0)
+        (let ((wait-timeout (%deadline-wait-timeout deadline)))
+          (when (eq wait-timeout :expired)
             (return nil))
           (condvar-wait (http2-connection-ctrl-drain-condvar conn)
                         (http2-connection-ctrl-lock conn)
-                        :timeout (max 0.001d0 rem)))))))
+                        :timeout wait-timeout))))))
+
+(defun %h2-clear-ctrl-queue-locked (conn)
+  "Drops all queued control frames on CONN. Caller holds ctrl-lock."
+  (setf (http2-connection-ctrl-queue-head conn) nil
+        (http2-connection-ctrl-queue-tail conn) nil
+        (http2-connection-ctrl-queue-count conn) 0
+        (http2-connection-ctrl-pending-conn-window-update conn) 0
+        (http2-connection-ctrl-pending-p conn) nil)
+  (when (http2-connection-ctrl-pending-stream-window-updates conn)
+    (clrhash (http2-connection-ctrl-pending-stream-window-updates conn))))
 
 (defun %http2-ctrl-writer-loop (conn)
   "Background writer loop that flushes queued HTTP/2 control frames so the
@@ -728,14 +788,8 @@ reader thread never blocks on WRITE-LOCK or socket backpressure."
       (bordeaux-threads:with-lock-held ((http2-connection-ctrl-lock conn))
         (loop
           (when (http2-connection-closed-p conn)
-            (setf (http2-connection-ctrl-queue-head conn) nil
-                  (http2-connection-ctrl-queue-tail conn) nil
-                  (http2-connection-ctrl-queue-count conn) 0
-                  (http2-connection-ctrl-pending-conn-window-update conn) 0
-                  (http2-connection-ctrl-pending-p conn) nil
-                  (http2-connection-ctrl-flushing-p conn) nil)
-            (when (http2-connection-ctrl-pending-stream-window-updates conn)
-              (clrhash (http2-connection-ctrl-pending-stream-window-updates conn)))
+            (%h2-clear-ctrl-queue-locked conn)
+            (setf (http2-connection-ctrl-flushing-p conn) nil)
             (condvar-broadcast (http2-connection-ctrl-drain-condvar conn))
             (return))
           (when (http2-connection-ctrl-pending-p conn)
@@ -762,13 +816,7 @@ reader thread never blocks on WRITE-LOCK or socket backpressure."
         (bordeaux-threads:with-lock-held ((http2-connection-ctrl-lock conn))
           (setf (http2-connection-ctrl-flushing-p conn) nil)
           (when (http2-connection-closed-p conn)
-            (setf (http2-connection-ctrl-queue-head conn) nil
-                  (http2-connection-ctrl-queue-tail conn) nil
-                  (http2-connection-ctrl-queue-count conn) 0
-                  (http2-connection-ctrl-pending-conn-window-update conn) 0
-                  (http2-connection-ctrl-pending-p conn) nil)
-            (when (http2-connection-ctrl-pending-stream-window-updates conn)
-              (clrhash (http2-connection-ctrl-pending-stream-window-updates conn))))
+            (%h2-clear-ctrl-queue-locked conn))
           (when (or (http2-connection-closed-p conn)
                     (not (http2-connection-ctrl-pending-p conn)))
             (condvar-broadcast (http2-connection-ctrl-drain-condvar conn))))))))
@@ -852,10 +900,23 @@ Caller holds CONN's write-lock."
 
 (defun http2-send-headers (conn stream headers &key (end-stream nil))
   "HPACK-encodes HEADERS and writes HEADERS (+ CONTINUATION if needed) under
-CONN's write-lock so HPACK dynamic table ordering matches wire order."
-  (let ((stream-id (http2-stream-id stream)))
+CONN's write-lock so HPACK dynamic table ordering matches wire order. Refuses
+to emit HEADERS on a stream that has already been reset or closed."
+  (let ((stream-id (http2-stream-id stream))
+        (aborted-p nil))
     (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
-      (%http2-send-headers-locked conn stream-id headers end-stream))
+      (let ((drained-p (and (http2-connection-ctrl-pending-p conn)
+                            (%h2-drain-ctrl-locked conn))))
+        (if (%stream-aborted-p stream)
+            (progn
+              (when drained-p
+                (%h2-flush-write-buf-locked conn))
+              (setf aborted-p t))
+            (progn
+              (%h2-append-headers-raw-locked conn stream-id headers end-stream)
+              (%h2-flush-write-buf-locked conn)))))
+    (when aborted-p
+      (%check-send-window-grant stream nil))
     (when end-stream
       (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
         (setf (http2-stream-end-stream-sent-p stream) t)))))
@@ -912,12 +973,9 @@ Returns number of bytes reserved (<= min(WANTED, +H2-WRITE-BATCH-SIZE+)),
               (decf (http2-connection-conn-send-window conn) avail)
               (decf (http2-stream-send-window stream) avail)
               (return avail)))
-          (let ((wait-timeout nil))
-            (when deadline
-              (let ((rem (- deadline (monotonic-time-seconds))))
-                (when (<= rem 0.0d0)
-                  (return :timeout))
-                (setf wait-timeout (max 0.001d0 rem))))
+          (let ((wait-timeout (%deadline-wait-timeout deadline)))
+            (when (eq wait-timeout :expired)
+              (return :timeout))
             (condvar-wait (http2-connection-window-condvar conn)
                           (http2-connection-window-lock conn)
                           :timeout wait-timeout)))))))
@@ -958,8 +1016,21 @@ peer max-frame-size and connection/stream flow-control windows."
          (stream-id (http2-stream-id stream)))
     (if (zerop total)
         (when end-stream
-          (http2-send-frame conn +h2-frame-data+ +h2-flag-end-stream+
-                            stream-id *empty-octet-vector*)
+          (let ((aborted-p nil))
+            (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
+              (let ((drained-p (and (http2-connection-ctrl-pending-p conn)
+                                    (%h2-drain-ctrl-locked conn))))
+                (if (%stream-aborted-p stream)
+                    (progn
+                      (when drained-p
+                        (%h2-flush-write-buf-locked conn))
+                      (setf aborted-p t))
+                    (progn
+                      (%h2-append-frame-locked conn +h2-frame-data+ +h2-flag-end-stream+
+                                               stream-id *empty-octet-vector*)
+                      (%h2-flush-write-buf-locked conn)))))
+            (when aborted-p
+              (%check-send-window-grant stream nil)))
           (bordeaux-threads:with-lock-held ((http2-stream-lock stream))
             (setf (http2-stream-end-stream-sent-p stream) t)))
         (let ((offset 0))
@@ -970,18 +1041,22 @@ peer max-frame-size and connection/stream flow-control windows."
                      (let ((batch-end (+ offset grant))
                            (aborted-p nil))
                        (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
-                         (if (or (http2-stream-rst-error-code stream)
-                                 (http2-stream-closed-error stream))
-                             (setf aborted-p t)
-                             (let ((max-frame (http2-connection-peer-max-frame-size conn)))
-                               (loop while (< offset batch-end)
-                                     do (let* ((frame-end (min batch-end (+ offset max-frame)))
-                                               (flags (if (and (= frame-end total) end-stream)
-                                                          +h2-flag-end-stream+ 0)))
-                                          (%h2-append-frame-locked
-                                           conn +h2-frame-data+ flags stream-id bytes offset frame-end)
-                                          (setf offset frame-end)))
-                               (%h2-flush-write-buf-locked conn))))
+                         (let ((drained-p (and (http2-connection-ctrl-pending-p conn)
+                                               (%h2-drain-ctrl-locked conn))))
+                           (if (%stream-aborted-p stream)
+                               (progn
+                                 (when drained-p
+                                   (%h2-flush-write-buf-locked conn))
+                                 (setf aborted-p t))
+                               (let ((max-frame (http2-connection-peer-max-frame-size conn)))
+                                 (loop while (< offset batch-end)
+                                       do (let* ((frame-end (min batch-end (+ offset max-frame)))
+                                                 (flags (if (and (= frame-end total) end-stream)
+                                                            +h2-flag-end-stream+ 0)))
+                                            (%h2-append-frame-locked
+                                             conn +h2-frame-data+ flags stream-id bytes offset frame-end)
+                                            (setf offset frame-end)))
+                                 (%h2-flush-write-buf-locked conn)))))
                        (when aborted-p
                          (%refund-send-window conn stream grant)
                          (%check-send-window-grant stream nil)))))
@@ -1034,16 +1109,20 @@ optionally appending TRAILERS (+ END_STREAM) on the final batch."
                (let ((batch-end (+ offset grant))
                      (aborted-p nil))
                  (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
-                   (if (or (http2-stream-rst-error-code stream)
-                           (http2-stream-closed-error stream))
-                       (setf aborted-p t)
-                       (progn
-                         (%h2-append-grpc-range-locked
-                          conn stream-id compressed-p msg-len bytes offset batch-end total
-                          (and end-stream (null trailers)))
-                         (when (and trailers (= batch-end total))
-                           (%h2-append-headers-locked conn stream-id trailers t))
-                         (%h2-flush-write-buf-locked conn))))
+                   (let ((drained-p (and (http2-connection-ctrl-pending-p conn)
+                                         (%h2-drain-ctrl-locked conn))))
+                     (if (%stream-aborted-p stream)
+                         (progn
+                           (when drained-p
+                             (%h2-flush-write-buf-locked conn))
+                           (setf aborted-p t))
+                         (progn
+                           (%h2-append-grpc-range-locked
+                            conn stream-id compressed-p msg-len bytes offset batch-end total
+                            (and end-stream (null trailers)))
+                           (when (and trailers (= batch-end total))
+                             (%h2-append-headers-raw-locked conn stream-id trailers t))
+                           (%h2-flush-write-buf-locked conn)))))
                  (when aborted-p
                    (%refund-send-window conn stream grant)
                    (%check-send-window-grant stream nil))
@@ -1080,19 +1159,30 @@ the initial HEADERS flush completes."
            (total (+ 5 msg-len))
            (stream-id (http2-stream-id stream))
            (sent-offset 0)
-           (done-p nil))
+           (done-p nil)
+           (aborted-p nil))
       (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
-        (%h2-append-headers-locked conn stream-id response-headers nil)
-        (let* ((try-want (min total +h2-write-batch-size+))
-               (grant (%try-reserve-send-window conn stream try-want)))
-          (when (and grant (plusp grant))
-            (%h2-append-grpc-range-locked
-             conn stream-id compressed-p msg-len bytes 0 grant total nil)
-            (setf sent-offset grant)
-            (when (= sent-offset total)
-              (%h2-append-headers-locked conn stream-id trailers t)
-              (setf done-p t))))
-        (%h2-flush-write-buf-locked conn))
+        (let ((drained-p (and (http2-connection-ctrl-pending-p conn)
+                              (%h2-drain-ctrl-locked conn))))
+          (if (%stream-aborted-p stream)
+              (progn
+                (when drained-p
+                  (%h2-flush-write-buf-locked conn))
+                (setf aborted-p t))
+              (progn
+                (%h2-append-headers-raw-locked conn stream-id response-headers nil)
+                (let* ((try-want (min total +h2-write-batch-size+))
+                       (grant (%try-reserve-send-window conn stream try-want)))
+                  (when (and grant (plusp grant))
+                    (%h2-append-grpc-range-locked
+                     conn stream-id compressed-p msg-len bytes 0 grant total nil)
+                    (setf sent-offset grant)
+                    (when (= sent-offset total)
+                      (%h2-append-headers-raw-locked conn stream-id trailers t)
+                      (setf done-p t))))
+                (%h2-flush-write-buf-locked conn)))))
+      (when aborted-p
+        (%check-send-window-grant stream nil))
       (when on-headers-sent
         (funcall on-headers-sent))
       (if done-p
@@ -1218,10 +1308,7 @@ allows opening another client stream on CONN."
              (condvar-broadcast (http2-connection-streams-condvar conn))))))
     (bordeaux-threads:with-lock-held ((http2-connection-streams-lock conn))
       (loop
-        (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-          (error 'grpc-call-error
-                 :call-error :grpc-status-cancelled
-                 :status-message "Call cancelled"))
+        (%check-cancel-token cancel-token)
         (when (or (http2-connection-closed-p conn)
                   (http2-connection-idle-closing-p conn)
                   (http2-connection-goaway-received-p conn))
@@ -1232,15 +1319,12 @@ allows opening another client stream on CONN."
           (when (or (null limit)
                     (< (hash-table-count (http2-connection-streams conn)) limit))
             (return t)))
-        (let ((wait-timeout nil))
-          (when deadline
-            (let ((rem (- deadline (monotonic-time-seconds))))
-              (when (<= rem 0.0d0)
-                (error 'grpc-call-error
-                       :call-error :grpc-status-deadline-exceeded
-                       :status-message
-                       "Deadline exceeded waiting for HTTP/2 concurrent stream slot"))
-              (setf wait-timeout (max 0.001d0 rem))))
+        (let ((wait-timeout (%deadline-wait-timeout deadline)))
+          (when (eq wait-timeout :expired)
+            (error 'grpc-call-error
+                   :call-error :grpc-status-deadline-exceeded
+                   :status-message
+                   "Deadline exceeded waiting for HTTP/2 concurrent stream slot"))
           (incf (http2-connection-streams-waiters conn))
           (unwind-protect
                (condvar-wait (http2-connection-streams-condvar conn)
@@ -1287,10 +1371,7 @@ Caller holds CONN's write-lock."
 initial HEADERS atomically under CONN's write-lock so client stream IDs always
 appear on the wire in strictly increasing order (RFC 7540 Section 5.1.1).
 Enforces peer SETTINGS_MAX_CONCURRENT_STREAMS without holding write-lock while waiting."
-  (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-    (error 'grpc-call-error
-           :call-error :grpc-status-cancelled
-           :status-message "Call cancelled"))
+  (%check-cancel-token cancel-token)
   (when (and deadline (>= (monotonic-time-seconds) deadline))
     (error 'grpc-call-error
            :call-error :grpc-status-deadline-exceeded
@@ -1298,10 +1379,7 @@ Enforces peer SETTINGS_MAX_CONCURRENT_STREAMS without holding write-lock while w
   (let ((stream nil)
         (err nil))
     (loop
-      (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-        (error 'grpc-call-error
-               :call-error :grpc-status-cancelled
-               :status-message "Call cancelled"))
+      (%check-cancel-token cancel-token)
       (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
         (setf stream (%register-client-stream-locked
                       conn headers end-stream grpc-framing-p max-receive-message-size))
@@ -1328,10 +1406,7 @@ Enforces peer SETTINGS_MAX_CONCURRENT_STREAMS without holding write-lock while w
   "Opens a gRPC client stream on CONN and sends PAYLOAD (with its 5-byte gRPC
 prefix), coalescing HEADERS and DATA (+ END_STREAM) into a single write flush
 when the payload fits in the initial send window and write batch."
-  (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-    (error 'grpc-call-error
-           :call-error :grpc-status-cancelled
-           :status-message "Call cancelled"))
+  (%check-cancel-token cancel-token)
   (when (and deadline (>= (monotonic-time-seconds) deadline))
     (error 'grpc-call-error
            :call-error :grpc-status-deadline-exceeded
@@ -1345,10 +1420,7 @@ when the payload fits in the initial send window and write batch."
            (sent-offset 0)
            (done-p nil))
       (loop
-        (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-          (error 'grpc-call-error
-                 :call-error :grpc-status-cancelled
-                 :status-message "Call cancelled"))
+        (%check-cancel-token cancel-token)
         (bordeaux-threads:with-lock-held ((http2-connection-write-lock conn))
           (setf stream (%register-client-stream-locked
                         conn headers nil t max-receive-message-size))
@@ -1590,12 +1662,9 @@ gRPC framing detected an error (compressed flag, oversize, or truncation)."
                       (http2-stream-rst-error-code stream)
                       (http2-stream-closed-error stream))
               (return (values nil :eof)))
-            (let ((wait-timeout nil))
-              (when deadline
-                (let ((rem (- deadline (monotonic-time-seconds))))
-                  (when (<= rem 0.0d0)
-                    (return (values nil :timeout)))
-                  (setf wait-timeout (max 0.001d0 rem))))
+            (let ((wait-timeout (%deadline-wait-timeout deadline)))
+              (when (eq wait-timeout :expired)
+                (return (values nil :timeout)))
               (condvar-wait (http2-stream-condvar stream)
                             (http2-stream-lock stream)
                             :timeout wait-timeout))))
@@ -1625,12 +1694,9 @@ Returns (VALUES octet-vector NIL) when data is available,
                       (http2-stream-rst-error-code stream)
                       (http2-stream-closed-error stream))
               (return (values nil :eof)))
-            (let ((wait-timeout nil))
-              (when deadline
-                (let ((rem (- deadline (monotonic-time-seconds))))
-                  (when (<= rem 0.0d0)
-                    (return (values nil :timeout)))
-                  (setf wait-timeout (max 0.001d0 rem))))
+            (let ((wait-timeout (%deadline-wait-timeout deadline)))
+              (when (eq wait-timeout :expired)
+                (return (values nil :timeout)))
               (condvar-wait (http2-stream-condvar stream)
                             (http2-stream-lock stream)
                             :timeout wait-timeout))))
@@ -1652,12 +1718,9 @@ Returns T on completion or NIL if DEADLINE expired."
                 (http2-stream-rst-error-code stream)
                 (http2-stream-closed-error stream))
         (return t))
-      (let ((wait-timeout nil))
-        (when deadline
-          (let ((rem (- deadline (monotonic-time-seconds))))
-            (when (<= rem 0.0d0)
-              (return nil))
-            (setf wait-timeout (max 0.001d0 rem))))
+      (let ((wait-timeout (%deadline-wait-timeout deadline)))
+        (when (eq wait-timeout :expired)
+          (return nil))
         (condvar-wait (http2-stream-condvar stream)
                       (http2-stream-lock stream)
                       :timeout wait-timeout)))))
@@ -1886,11 +1949,12 @@ and notifies any registered cancel listeners."
       (%invoke-cancel-listeners listeners))))
 
 (defun %reset-stream (conn stream-id error-code)
-  "Sends RST_STREAM for STREAM-ID and, if the stream is still known, fails it locally."
-  (http2-send-rst-stream conn stream-id error-code)
+  "Marks STREAM-ID failed locally first (so concurrent writers observe the reset
+before any queued RST_STREAM drains onto the wire) and enqueues RST_STREAM."
   (let ((stream (http2-get-stream conn stream-id)))
     (when stream
-      (%fail-stream-locally conn stream error-code))))
+      (%fail-stream-locally conn stream error-code)))
+  (http2-send-rst-stream conn stream-id error-code))
 
 (defun %handle-window-update-frame-buf (conn stream-id payload payload-len)
   (unless (= payload-len 4)
@@ -2088,6 +2152,23 @@ to the connection's on-new-stream callback."
            (http2-send-rst-stream conn stream-id +h2-error-internal-error+)
            (http2-remove-stream conn stream-id)))))))
 
+(defun %headers-grpc-status-non-ok-p (headers)
+  "Returns T if HEADERS carry an explicit non-OK grpc-status value, matching
+EXTRACT-GRPC-STATUS-FROM-HEADERS parsing."
+  (let ((pair (assoc "grpc-status" headers :test #'string=)))
+    (when pair
+      (let ((code (ignore-errors (parse-integer (cdr pair)))))
+        (not (eql code 0))))))
+
+(defun %clear-partial-grpc-message-locked (stream)
+  "Discards any partially assembled gRPC message on STREAM. Caller holds STREAM's lock."
+  (setf (http2-stream-grpc-msg-buf stream) nil
+        (http2-stream-grpc-msg-pos stream) 0
+        (http2-stream-grpc-msg-len stream) 0
+        (http2-stream-grpc-hdr-pos stream) 0
+        (http2-stream-grpc-hdr-acc stream) 0
+        (http2-stream-grpc-in-progress-needed stream) 0))
+
 (defun %mark-truncated-grpc-message-locked (stream)
   "Records an INTERNAL error on STREAM if END_STREAM arrived mid-gRPC-message.
 Caller holds STREAM's lock."
@@ -2174,7 +2255,11 @@ Caller holds STREAM's lock."
                             (setf (http2-stream-trailers existing) headers
                                   (http2-stream-trailers-received-p existing) t))))
                     (when end-stream-p
-                      (%mark-truncated-grpc-message-locked existing)
+                      (if (%headers-grpc-status-non-ok-p headers)
+                          ;; Server aborted mid-message with explicit non-OK trailers:
+                          ;; preserve the server's status instead of masking it as INTERNAL.
+                          (%clear-partial-grpc-message-locked existing)
+                          (%mark-truncated-grpc-message-locked existing))
                       (setf (http2-stream-end-stream-received-p existing) t)
                       (condvar-broadcast (http2-stream-condvar existing))))))
                (cond
@@ -2368,7 +2453,7 @@ into their final octet-vectors without intermediate chunk allocations or copies.
                                     (%drain-transport-bytes conn remaining)
                                     (setf remaining 0))
                                    ((zerop mlen)
-                                    (push (make-octet-vector 0) completed))
+                                    (push *empty-octet-vector* completed))
                                    (t
                                     (let ((init-cap (if (<= mlen remaining)
                                                         mlen
@@ -2738,12 +2823,12 @@ closes, or monotonic DEADLINE passes. Returns T if acked/closed, NIL on timeout.
       (when (or (http2-connection-closed-p conn)
                 (http2-connection-shutdown-ping-acked-p conn))
         (return t))
-      (let ((rem (- deadline (monotonic-time-seconds))))
-        (when (<= rem 0.0d0)
+      (let ((wait-timeout (%deadline-wait-timeout deadline)))
+        (when (eq wait-timeout :expired)
           (return nil))
         (condvar-wait (http2-connection-shutdown-condvar conn)
                       (http2-connection-keepalive-lock conn)
-                      :timeout (max 0.001d0 rem))))))
+                      :timeout wait-timeout)))))
 
 (defun http2-finish-graceful-shutdown (conn)
   "Phase 2 of RFC 7540 Section 6.8 graceful shutdown: records the final
@@ -2766,14 +2851,14 @@ Returns T if drained/closed, NIL on timeout."
       (when (or (http2-connection-closed-p conn)
                 (zerop (hash-table-count (http2-connection-streams conn))))
         (return t))
-      (let ((rem (- deadline (monotonic-time-seconds))))
-        (when (<= rem 0.0d0)
+      (let ((wait-timeout (%deadline-wait-timeout deadline)))
+        (when (eq wait-timeout :expired)
           (return nil))
         (incf (http2-connection-streams-waiters conn))
         (unwind-protect
              (condvar-wait (http2-connection-streams-condvar conn)
                            (http2-connection-streams-lock conn)
-                           :timeout (max 0.001d0 rem))
+                           :timeout wait-timeout)
           (decf (http2-connection-streams-waiters conn)))))))
 
 ;;; Handshake & Connection Startup / Shutdown

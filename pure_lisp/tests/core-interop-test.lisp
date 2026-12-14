@@ -95,6 +95,8 @@ server, which cannot report a port it was not given."
   (unwind-protect
        (let* ((sem (bordeaux-threads:make-semaphore))
               (port-box (list nil))
+              (server-box (list nil))
+              (completed-p nil)
               (big-str (make-string 120000 :initial-element #\Z))
               (null-str (format nil "A~CB~CC" #\Null #\Null))
               ;; Ensure C-core hooks are active for #:grpc client calls
@@ -108,7 +110,8 @@ server, which cannot report a port it was not given."
                       :num-threads 8
                       :dispatch-requests
                       (lambda (ms srv)
-                        (setf (car port-box) (cl-grpc:server-port srv))
+                        (setf (car port-box) (cl-grpc:server-port srv)
+                              (car server-box) srv)
                         (bordeaux-threads:signal-semaphore sem)
                         (cl-grpc:dispatch-requests ms srv :exit-count 12))))))))
          (unwind-protect
@@ -181,7 +184,10 @@ server, which cannot report a port it was not given."
                               for ac in acs
                               do (assert-equal (format nil "Hello Async~D" i)
                                                (ut:hello-reply.message
-                                                (grpc:async-call-wait ac)))))))))
+                                                (grpc:async-call-wait ac))))))))
+                (setf completed-p t))
+           (when (and (not completed-p) (car server-box))
+             (cl-grpc:stop-grpc-server (car server-box)))
            (bordeaux-threads:join-thread server-thread)))
     (cl-grpc:shutdown-grpc)
     (grpc:shutdown-grpc)))

@@ -235,16 +235,18 @@ growable octet vector OUT."
     (hpack-huffman-encode-into out octets :start start :end end)
     (growable-to-octet-vector out)))
 
-(defun hpack-huffman-decode (octets &key (start 0) (end (length octets)))
-  "Decodes RFC 7541 Huffman-encoded OCTETS[START..END) into an octet-vector.
-Signals HTTP2-PROTOCOL-ERROR on invalid EOS symbol or invalid trailing padding."
-  (declare (type octet-vector octets) (type fixnum start end))
-  (let ((out (make-growable-octet-vector (* 2 (max 1 (- end start)))))
+(defun %hpack-huffman-decode-into (octets start end out-buf)
+  "Decodes RFC 7541 Huffman-encoded OCTETS[START..END) into simple octet-vector
+OUT-BUF (allocating a larger vector if needed). Returns (VALUES buf decoded-len)."
+  (declare (type octet-vector octets out-buf) (type fixnum start end))
+  (let ((buf out-buf)
+        (cap (length out-buf))
+        (out-pos 0)
         (root *hpack-huffman-root*)
         (node *hpack-huffman-root*)
         (depth 0)
         (all-ones-p t))
-    (declare (type fixnum depth))
+    (declare (type octet-vector buf) (type fixnum cap out-pos depth))
     (loop for i of-type fixnum from start below end
           for byte of-type octet = (aref octets i)
           do (loop for bit-pos of-type fixnum from 7 downto 0
@@ -265,7 +267,14 @@ Signals HTTP2-PROTOCOL-ERROR on invalid EOS symbol or invalid trailing padding."
                             (error 'http2-protocol-error
                                    :error-code +h2-error-compression-error+
                                    :message "HPACK Huffman stream contains EOS symbol"))
-                          (vector-push-extend sym out)
+                          (when (>= out-pos cap)
+                            (let* ((new-cap (max 64 (ash cap 1)))
+                                   (new-buf (make-octet-vector new-cap)))
+                              (replace new-buf buf :end1 out-pos :end2 out-pos)
+                              (setf buf new-buf
+                                    cap new-cap)))
+                          (setf (aref buf out-pos) (the octet sym))
+                          (incf out-pos)
                           (setf node root
                                 depth 0
                                 all-ones-p t)))))
@@ -275,7 +284,21 @@ Signals HTTP2-PROTOCOL-ERROR on invalid EOS symbol or invalid trailing padding."
         (error 'http2-protocol-error
                :error-code +h2-error-compression-error+
                :message "Invalid HPACK Huffman trailing padding")))
-    (growable-to-octet-vector out)))
+    (values buf out-pos)))
+
+(defun hpack-huffman-decode (octets &key (start 0) (end (length octets)))
+  "Decodes RFC 7541 Huffman-encoded OCTETS[START..END) into an octet-vector.
+Signals HTTP2-PROTOCOL-ERROR on invalid EOS symbol or invalid trailing padding."
+  (declare (type fixnum start end))
+  (let ((vec (ensure-octet-vector octets)))
+    (multiple-value-bind (buf decoded-len)
+        (%hpack-huffman-decode-into vec start end
+                                    (make-octet-vector (* 2 (max 1 (- end start)))))
+      (if (= decoded-len (length buf))
+          buf
+          (let ((out (make-octet-vector decoded-len)))
+            (replace out buf :end1 decoded-len :end2 decoded-len)
+            out)))))
 
 ;;; RFC 7541 Section 5.1: Integer Representation
 
@@ -337,9 +360,64 @@ Returns (VALUES value next-pos)."
 
 ;;; RFC 7541 Section 5.2: String Literal Representation
 
+(defun %hpack-huffman-encode-ascii-into (out string)
+  "Appends RFC 7541 Appendix B Huffman-encoded ASCII STRING into growable OUT."
+  (declare (type string string))
+  (let ((table *hpack-huffman-table*)
+        (len (length string))
+        (acc 0)
+        (bits 0))
+    (declare (type simple-vector table)
+             (type fixnum len bits)
+             (type (unsigned-byte 64) acc))
+    (dotimes (i len)
+      (let* ((entry (aref table (char-code (char string i))))
+             (code (the (unsigned-byte 32) (car entry)))
+             (nbits (the fixnum (cdr entry))))
+        (declare (type (unsigned-byte 32) code) (type fixnum nbits))
+        (setf acc (logior (ash acc nbits) code))
+        (incf bits nbits)
+        (loop while (>= bits 8)
+              do (decf bits 8)
+                 (vector-push-extend (logand (ash acc (- bits)) #xFF) out))
+        (setf acc (logand acc (1- (ash 1 bits))))))
+    (when (plusp bits)
+      (let* ((pad (- 8 bits))
+             (last-byte (logior (ash (logand acc (1- (ash 1 bits))) pad)
+                                (1- (ash 1 pad)))))
+        (vector-push-extend (logand last-byte #xFF) out))))
+  out)
+
 (defun hpack-encode-string (buf string &key (huffman t))
   "Encodes STRING (or octet-vector) into BUF, using Huffman compression when
 HUFFMAN is true and produces a strictly shorter encoding."
+  (when (stringp string)
+    ;; Zero-allocation fast path for ASCII header names and values.
+    (let ((len (length string))
+          (table *hpack-huffman-table*)
+          (total-bits 0)
+          (ascii-p t))
+      (declare (type simple-vector table) (type fixnum len total-bits))
+      (dotimes (i len)
+        (let ((code (char-code (char string i))))
+          (declare (type fixnum code))
+          (when (>= code #x80)
+            (setf ascii-p nil)
+            (return))
+          (when huffman
+            (incf total-bits (the fixnum (cdr (aref table code)))))))
+      (when ascii-p
+        (let ((huff-len (ash (+ total-bits 7) -3)))
+          (declare (type fixnum huff-len))
+          (if (and huffman (< huff-len len))
+              (progn
+                (hpack-encode-integer buf huff-len 7 #x80)
+                (%hpack-huffman-encode-ascii-into buf string))
+              (progn
+                (hpack-encode-integer buf len 7 #x00)
+                (dotimes (i len)
+                  (vector-push-extend (char-code (char string i)) buf)))))
+        (return-from hpack-encode-string buf))))
   (let* ((raw (if (stringp string) (string-to-utf8 string) (ensure-octet-vector string)))
          (raw-len (length raw))
          (huff-len (if huffman (hpack-huffman-encoded-length raw) raw-len)))
@@ -353,7 +431,27 @@ HUFFMAN is true and produces a strictly shorter encoding."
           (append-octets buf raw))))
   buf)
 
-(defun hpack-decode-string (octets pos end)
+;;; RFC 7541 Section 4: Dynamic Table
+
+(defstruct (hpack-context (:constructor %make-hpack-context))
+  "Stateful HPACK encoder or decoder context holding the dynamic table."
+  ;; Entries stored newest-first as (name value entry-size name-wire-len).
+  (dynamic-table nil :type list)
+  (current-size 0 :type (integer 0 *))
+  (max-size 4096 :type (integer 0 *))
+  (protocol-max-size 4096 :type (integer 0 *))
+  (pending-min-size-update nil :type (or null (integer 0 *)))
+  (pending-size-update nil :type (or null (integer 0 *)))
+  (scratch-buf (make-octet-vector 256) :type octet-vector))
+
+(defmethod print-object ((ctx hpack-context) stream)
+  (print-unreadable-object (ctx stream :type t :identity t)
+    (format stream "~D/~D bytes (~D entries)"
+            (hpack-context-current-size ctx)
+            (hpack-context-max-size ctx)
+            (length (hpack-context-dynamic-table ctx)))))
+
+(defun hpack-decode-string (octets pos end &optional ctx)
   "Decodes an HPACK string literal from OCTETS[POS..END).
 Returns (VALUES decoded-string next-pos wire-byte-length)."
   (declare (type octet-vector octets) (type fixnum pos end))
@@ -372,23 +470,21 @@ Returns (VALUES decoded-string next-pos wire-byte-length)."
                  :error-code +h2-error-compression-error+
                  :message "Truncated HPACK string payload"))
         (if huffman-p
-            (let ((raw (hpack-huffman-decode octets :start next-pos :end data-end)))
-              (values (utf8-to-string raw) data-end (length raw)))
+            (if ctx
+                (multiple-value-bind (buf decoded-len)
+                    (%hpack-huffman-decode-into octets next-pos data-end
+                                                (hpack-context-scratch-buf ctx))
+                  (when (and (not (eq buf (hpack-context-scratch-buf ctx)))
+                             (<= (length buf) 8192))
+                    (setf (hpack-context-scratch-buf ctx) buf))
+                  (values (utf8-to-string buf :start 0 :end decoded-len)
+                          data-end
+                          decoded-len))
+                (let ((raw (hpack-huffman-decode octets :start next-pos :end data-end)))
+                  (values (utf8-to-string raw) data-end (length raw))))
             (values (utf8-to-string octets :start next-pos :end data-end)
                     data-end
                     str-len))))))
-
-;;; RFC 7541 Section 4: Dynamic Table
-
-(defstruct (hpack-context (:constructor %make-hpack-context))
-  "Stateful HPACK encoder or decoder context holding the dynamic table."
-  ;; Entries stored newest-first as (name value entry-size name-wire-len).
-  (dynamic-table nil :type list)
-  (current-size 0 :type (integer 0 *))
-  (max-size 4096 :type (integer 0 *))
-  (protocol-max-size 4096 :type (integer 0 *))
-  (pending-min-size-update nil :type (or null (integer 0 *)))
-  (pending-size-update nil :type (or null (integer 0 *))))
 
 (defun make-hpack-context (&key (max-size 4096))
   "Creates a fresh HPACK context with dynamic table limit MAX-SIZE."
@@ -583,54 +679,64 @@ decoded list (uncompressed name and value wire octet lengths plus 32 bytes per
 field) exceeds it, the rest of the block is still decoded so CTX stays in sync
 with the peer, and then HTTP2-STREAM-ERROR (ENHANCE_YOUR_CALM) is signalled:
 only the stream carrying the block is at fault."
-  (let ((pos start)
+  (declare (type fixnum start end))
+  (let ((vec (ensure-octet-vector octets))
+        (pos start)
         (headers nil)
         (list-size 0)
         (oversize-p nil)
         (allow-size-update-p t))
-    (flet ((collect (name value name-wire-len value-wire-len)
-             (when (%header-name-has-uppercase-p name)
-               (error 'http2-protocol-error
-                      :error-code +h2-error-protocol-error+
-                      :message (format nil "Uppercase HTTP/2 header field name ~S" name)))
-             (unless oversize-p
-               (incf list-size (+ name-wire-len value-wire-len 32))
-               (if (and max-list-size (> list-size max-list-size))
-                   (setf oversize-p t)
-                   (push (cons name value) headers)))))
+    (declare (type octet-vector vec) (type fixnum pos list-size))
+    (labels ((collect (name value name-wire-len value-wire-len)
+               (declare (type fixnum name-wire-len value-wire-len))
+               (unless oversize-p
+                 (incf list-size (+ name-wire-len value-wire-len 32))
+                 (if (and max-list-size (> list-size max-list-size))
+                     (setf oversize-p t)
+                     (push (cons name value) headers))))
+             (decode-literal (prefix-bits index-p)
+             (setf allow-size-update-p nil)
+             (multiple-value-bind (idx next-pos)
+                 (hpack-decode-integer vec pos end prefix-bits)
+               (setf pos next-pos)
+               (let ((name nil)
+                     (nlen 0))
+                 (declare (type fixnum nlen))
+                 (if (zerop idx)
+                     (multiple-value-bind (decoded-name p2 decoded-nlen)
+                         (hpack-decode-string vec pos end ctx)
+                       (when (%header-name-has-uppercase-p decoded-name)
+                         (error 'http2-protocol-error
+                                :error-code +h2-error-protocol-error+
+                                :message (format nil "Uppercase HTTP/2 header field name ~S"
+                                                 decoded-name)))
+                       (setf name decoded-name pos p2 nlen decoded-nlen))
+                     (multiple-value-bind (indexed-name indexed-val indexed-nlen)
+                         (hpack-lookup-index ctx idx)
+                       (declare (ignore indexed-val))
+                       (setf name indexed-name nlen indexed-nlen)))
+                 (multiple-value-bind (value p3 vlen)
+                     (hpack-decode-string vec pos end ctx)
+                   (setf pos p3)
+                   (when index-p
+                     (hpack-insert-entry ctx name value nlen vlen))
+                   (collect name value nlen vlen))))))
       (loop while (< pos end)
-            do (let ((b (aref octets pos)))
+            do (let ((b (aref vec pos)))
+                 (declare (type octet b))
                  (cond
                    ;; 1xxxxxxx: Indexed Header Field
                    ((not (zerop (logand b #x80)))
                     (setf allow-size-update-p nil)
                     (multiple-value-bind (idx next-pos)
-                        (hpack-decode-integer octets pos end 7)
+                        (hpack-decode-integer vec pos end 7)
                       (setf pos next-pos)
                       (multiple-value-bind (name value nlen vlen)
                           (hpack-lookup-index ctx idx)
                         (collect name value nlen vlen))))
                    ;; 01xxxxxx: Literal Header Field with Incremental Indexing
                    ((not (zerop (logand b #x40)))
-                    (setf allow-size-update-p nil)
-                    (multiple-value-bind (idx next-pos)
-                        (hpack-decode-integer octets pos end 6)
-                      (setf pos next-pos)
-                      (let ((name nil)
-                            (nlen 0))
-                        (if (zerop idx)
-                            (multiple-value-bind (decoded-name p2 decoded-nlen)
-                                (hpack-decode-string octets pos end)
-                              (setf name decoded-name pos p2 nlen decoded-nlen))
-                            (multiple-value-bind (indexed-name indexed-val indexed-nlen)
-                                (hpack-lookup-index ctx idx)
-                              (declare (ignore indexed-val))
-                              (setf name indexed-name nlen indexed-nlen)))
-                        (multiple-value-bind (value p3 vlen)
-                            (hpack-decode-string octets pos end)
-                          (setf pos p3)
-                          (hpack-insert-entry ctx name value nlen vlen)
-                          (collect name value nlen vlen)))))
+                    (decode-literal 6 t))
                    ;; 001xxxxx: Dynamic Table Size Update
                    ((not (zerop (logand b #x20)))
                     (unless allow-size-update-p
@@ -638,7 +744,7 @@ only the stream carrying the block is at fault."
                              :error-code +h2-error-compression-error+
                              :message "HPACK dynamic table size update after header field"))
                     (multiple-value-bind (new-size next-pos)
-                        (hpack-decode-integer octets pos end 5)
+                        (hpack-decode-integer vec pos end 5)
                       (setf pos next-pos)
                       (when (> new-size (hpack-context-protocol-max-size ctx))
                         (error 'http2-protocol-error
@@ -648,24 +754,7 @@ only the stream carrying the block is at fault."
                       (hpack-set-max-table-size ctx new-size)))
                    ;; 0001xxxx (Never Indexed) or 0000xxxx (Without Indexing)
                    (t
-                    (setf allow-size-update-p nil)
-                    (multiple-value-bind (idx next-pos)
-                        (hpack-decode-integer octets pos end 4)
-                      (setf pos next-pos)
-                      (let ((name nil)
-                            (nlen 0))
-                        (if (zerop idx)
-                            (multiple-value-bind (decoded-name p2 decoded-nlen)
-                                (hpack-decode-string octets pos end)
-                              (setf name decoded-name pos p2 nlen decoded-nlen))
-                            (multiple-value-bind (indexed-name indexed-val indexed-nlen)
-                                (hpack-lookup-index ctx idx)
-                              (declare (ignore indexed-val))
-                              (setf name indexed-name nlen indexed-nlen)))
-                        (multiple-value-bind (value p3 vlen)
-                            (hpack-decode-string octets pos end)
-                          (setf pos p3)
-                          (collect name value nlen vlen)))))))))
+                    (decode-literal 4 nil))))))
     (when oversize-p
       (error 'http2-stream-error
              :error-code +h2-error-enhance-your-calm+

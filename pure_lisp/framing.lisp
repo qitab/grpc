@@ -25,18 +25,37 @@ Returns :IDENTITY (default), :GZIP, or (CONS :UNSUPPORTED raw-value)."
             (t
              (cons :unsupported val)))))))
 
+(defun %accept-encoding-value-has-gzip-p (s)
+  "Returns T if comma-separated grpc-accept-encoding value S contains \"gzip\"."
+  (declare (type string s))
+  (let ((len (length s))
+        (pos 0))
+    (declare (type fixnum len pos))
+    (loop while (< pos len)
+          do (let* ((comma (or (position #\, s :start pos) len))
+                    (tstart pos)
+                    (tend comma))
+               (declare (type fixnum comma tstart tend))
+               (loop while (and (< tstart tend)
+                                (let ((ch (char s tstart)))
+                                  (or (char= ch #\Space) (char= ch #\Tab))))
+                     do (incf tstart))
+               (loop while (and (< tstart tend)
+                                (let ((ch (char s (1- tend))))
+                                  (or (char= ch #\Space) (char= ch #\Tab))))
+                     do (decf tend))
+               (when (and (= (- tend tstart) 4)
+                          (string-equal s "gzip" :start1 tstart :end1 tend))
+                 (return-from %accept-encoding-value-has-gzip-p t))
+               (setf pos (1+ comma)))))
+  nil)
+
 (defun peer-accepts-gzip-p (headers)
   "Returns T if HTTP/2 HEADERS advertise gzip in any grpc-accept-encoding field."
   (dolist (pair headers)
-    (when (string= (car pair) "grpc-accept-encoding")
-      (loop with s = (cdr pair)
-            with start = 0
-            for comma = (position #\, s :start start)
-            for token = (string-trim '(#\Space #\Tab) (subseq s start comma))
-            when (string-equal token "gzip")
-              do (return-from peer-accepts-gzip-p t)
-            while comma
-            do (setf start (1+ comma)))))
+    (when (and (string= (car pair) "grpc-accept-encoding")
+               (%accept-encoding-value-has-gzip-p (cdr pair)))
+      (return-from peer-accepts-gzip-p t)))
   nil)
 
 (defun %compressed-wire-size-limit (max-recv)
@@ -102,6 +121,10 @@ across arbitrary HTTP/2 DATA frame boundaries."
   (chunks-tail nil :type list)
   (head-offset 0 :type fixnum)
   (available-bytes 0 :type fixnum))
+
+(defmethod print-object ((mbuf grpc-message-buffer) stream)
+  (print-unreadable-object (mbuf stream :type t :identity t)
+    (format stream "~D byte~:P" (grpc-message-buffer-available-bytes mbuf))))
 
 (defun grpc-buffer-append (mbuf octets)
   "Appends octet-vector OCTETS into MBUF."
@@ -242,11 +265,22 @@ uses unsupported or corrupt compression."
 
 (defun reserved-http2-or-grpc-header-p (name)
   "Returns T if NAME is a pseudo-header or gRPC transport header."
-  (or (and (plusp (length name)) (char= (char name 0) #\:))
-      (member name '("content-type" "te" "user-agent" "grpc-timeout"
-                     "grpc-encoding" "grpc-accept-encoding"
-                     "grpc-status" "grpc-message")
-              :test #'string-equal)))
+  (declare (type string name))
+  (let ((len (length name)))
+    (declare (type fixnum len))
+    (when (plusp len)
+      (case (char name 0)
+        (#\: t)
+        ((#\c #\C) (string-equal name "content-type"))
+        ((#\t #\T) (string-equal name "te"))
+        ((#\u #\U) (string-equal name "user-agent"))
+        ((#\g #\G)
+         (or (string-equal name "grpc-timeout")
+             (string-equal name "grpc-encoding")
+             (string-equal name "grpc-accept-encoding")
+             (string-equal name "grpc-status")
+             (string-equal name "grpc-message")))
+        (otherwise nil)))))
 
 (defun normalize-grpc-path (method-name)
   "Ensures METHOD-NAME starts with '/' as required by HTTP/2 :path."
@@ -273,6 +307,14 @@ uses unsupported or corrupt compression."
   "Returns T if VALUE only holds printable ASCII (0x20..0x7E)."
   (every (lambda (ch) (<= #x20 (char-code ch) #x7E)) value))
 
+(defun %lowercase-metadata-key (raw-key)
+  "Returns RAW-KEY as a lowercase string, avoiding allocation when already lowercase."
+  (let ((s (if (stringp raw-key) raw-key (string raw-key))))
+    (if (loop for i of-type fixnum from 0 below (length s)
+              thereis (upper-case-p (char s i)))
+        (string-downcase s)
+        s)))
+
 (defun encode-user-metadata (metadata)
   "Converts Lisp metadata entries ((key value) or (key . value)) to HTTP/2
 (name . value) pairs, lowercasing keys and base64-encoding -bin values.
@@ -280,7 +322,7 @@ Signals GRPC-CALL-ERROR for keys or values that may not go on the wire."
   (loop for entry in metadata
         for raw-key = (car entry)
         for raw-val = (if (consp (cdr entry)) (cadr entry) (cdr entry))
-        for key = (string-downcase (string raw-key))
+        for key = (%lowercase-metadata-key raw-key)
         do (unless (%valid-metadata-key-p key)
              (%metadata-error "Illegal metadata key ~S." key))
         collect (cons key
@@ -311,17 +353,22 @@ Signals GRPC-CALL-ERROR for keys or values that may not go on the wire."
 ((key value) ...) format used by context-metadata, base64-decoding -bin values.
 A -bin header holding several comma-joined values yields one entry per value.
 Signals GRPC-CALL-ERROR (:GRPC-STATUS-INTERNAL) on malformed -bin values."
-  (loop for (name . value) in headers
-        unless (reserved-http2-or-grpc-header-p name)
-          nconc (if (metadata-key-binary-p name)
-                    (loop for part in (%split-on-comma value)
-                          collect (list name
-                                        (handler-case (base64-decode part)
-                                          (error ()
-                                            (%metadata-error
-                                             "Malformed binary metadata value for ~S."
-                                             name)))))
-                    (list (list name value)))))
+  (let ((result nil))
+    (dolist (pair headers)
+      (let ((name (car pair))
+            (value (cdr pair)))
+        (unless (reserved-http2-or-grpc-header-p name)
+          (if (metadata-key-binary-p name)
+              (dolist (part (%split-on-comma value))
+                (push (list name
+                            (handler-case (base64-decode part)
+                              (error ()
+                                (%metadata-error
+                                 "Malformed binary metadata value for ~S."
+                                 name))))
+                      result))
+              (push (list name value) result)))))
+    (nreverse result)))
 
 (defparameter *grpc-header-method-post* '(":method" . "POST"))
 (defparameter *grpc-header-scheme-http* '(":scheme" . "http"))

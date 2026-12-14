@@ -390,3 +390,109 @@ with grpc-ssl-server-credentials-create and with-ssl-channel, including server
       (cl-grpc:stop-grpc-server srv)
       (ignore-errors (bordeaux-threads:join-thread disp-thread))
       (cl-grpc:free-ssl-server-credentials creds))))
+
+(defclass %tls-write-timeout-spy-transport (cl-grpc:transport)
+  ((inner :initarg :inner :reader %twts-inner)
+   (seen-timeouts :initform nil :accessor %twts-seen-timeouts)
+   (seen-deadlines :initform nil :accessor %twts-seen-deadlines)
+   (write-count :initform 0 :accessor %twts-write-count)
+   (delay-sec :initform 0 :accessor %twts-delay-sec)))
+
+(defmethod cl-grpc:transport-open-p ((tr %tls-write-timeout-spy-transport))
+  (cl-grpc:transport-open-p (%twts-inner tr)))
+
+(defmethod cl-grpc:transport-peer-address ((tr %tls-write-timeout-spy-transport))
+  (cl-grpc:transport-peer-address (%twts-inner tr)))
+
+(defmethod cl-grpc:transport-close ((tr %tls-write-timeout-spy-transport))
+  (cl-grpc:transport-close (%twts-inner tr)))
+
+(defmethod cl-grpc:transport-read-exact ((tr %tls-write-timeout-spy-transport) buffer
+                                         &key (start 0) (end (length buffer)) timeout)
+  (cl-grpc:transport-read-exact (%twts-inner tr) buffer
+                                :start start :end end :timeout timeout))
+
+(defmethod cl-grpc:transport-write-all ((tr %tls-write-timeout-spy-transport) buffer
+                                        &key (start 0) (end (length buffer)) timeout)
+  (push timeout (%twts-seen-timeouts tr))
+  (push cl-grpc::*transport-write-deadline* (%twts-seen-deadlines tr))
+  (incf (%twts-write-count tr))
+  (when (plusp (%twts-delay-sec tr))
+    (sleep (%twts-delay-sec tr)))
+  (cl-grpc:transport-write-all (%twts-inner tr) buffer
+                               :start start :end end :timeout timeout))
+
+(deftest test-tls-transport-write-timeout (tls-suite)
+  "Verify tls-transport transport-write-all propagates :timeout and
+*transport-write-deadline* to the inner transport and signals
+transport-timeout when already expired or expiring between chunks."
+  (let* ((pki (%generate-test-pki))
+         (ca-cert (getf pki :ca-cert))
+         (srv-key (getf pki :server-key))
+         (srv-cert (getf pki :server-cert))
+         (server-creds (cl-grpc:grpc-ssl-server-credentials-create
+                        :private-key srv-key
+                        :cert-chain srv-cert)))
+    (unwind-protect
+         (multiple-value-bind (raw-c raw-s) (cl-grpc::make-pipe-transport-pair)
+           (let ((spy (make-instance '%tls-write-timeout-spy-transport :inner raw-c))
+                 (c-tr nil)
+                 (s-tr nil)
+                 (s-err nil))
+             (unwind-protect
+                  (progn
+                    (let ((srv-th (bordeaux-threads:make-thread
+                                   (lambda ()
+                                     (handler-case
+                                         (setf s-tr (cl-grpc:tls-server-handshake
+                                                     raw-s server-creds :timeout 5))
+                                       (error (e)
+                                         (setf s-err e)
+                                         (ignore-errors (cl-grpc:transport-close raw-s))))))))
+                      (unwind-protect
+                           (setf c-tr (cl-grpc:tls-client-handshake
+                                       spy :timeout 5 :target "localhost:443"
+                                           :pem-root-certs ca-cert))
+                        (unless c-tr
+                          (ignore-errors (cl-grpc:transport-close raw-c)))
+                        (bordeaux-threads:join-thread srv-th)))
+                    (assert-false s-err)
+                    (setf (%twts-seen-timeouts spy) nil
+                          (%twts-seen-deadlines spy) nil
+                          (%twts-write-count spy) 0)
+                    ;; 1. Positive timeout propagates numeric timeout + deadline and round-trips.
+                    (let* ((payload (cl-grpc::string-to-utf8 "tls-timeout-ok"))
+                           (out (cl-grpc::make-octet-vector (length payload))))
+                      (cl-grpc:transport-write-all c-tr payload :timeout 1.5d0)
+                      (assert-true (plusp (%twts-write-count spy)))
+                      (assert-true (every #'numberp (%twts-seen-timeouts spy)))
+                      (assert-true (every #'numberp (%twts-seen-deadlines spy)))
+                      (assert-true (cl-grpc:transport-read-exact s-tr out :timeout 2))
+                      (assert-equalp payload out))
+                    ;; 2. Already-expired timeout fails before touching inner transport.
+                    (let ((before-count (%twts-write-count spy))
+                          (timed-out-p nil))
+                      (handler-case
+                          (cl-grpc:transport-write-all
+                           c-tr (cl-grpc::string-to-utf8 "expired") :timeout -0.01d0)
+                        (cl-grpc:transport-timeout () (setf timed-out-p t)))
+                      (assert-true timed-out-p)
+                      (assert-eql before-count (%twts-write-count spy)))
+                    ;; 3. Multi-chunk write expiring after chunk 1 signals transport-timeout
+                    ;;    before writing chunk 2.
+                    (let ((big (make-array (+ cl-grpc::+tls-max-write-chunk-size+ 1024)
+                                           :element-type 'cl-grpc::octet
+                                           :initial-element 42))
+                          (before-count (%twts-write-count spy))
+                          (timed-out-p nil))
+                      (setf (%twts-delay-sec spy) 0.05)
+                      (handler-case
+                          (cl-grpc:transport-write-all c-tr big :timeout 0.02d0)
+                        (cl-grpc:transport-timeout () (setf timed-out-p t)))
+                      (assert-true timed-out-p)
+                      (assert-eql (1+ before-count) (%twts-write-count spy))))
+               (when c-tr (ignore-errors (cl-grpc:transport-close c-tr)))
+               (when s-tr (ignore-errors (cl-grpc:transport-close s-tr)))
+               (unless c-tr (ignore-errors (cl-grpc:transport-close raw-c)))
+               (unless s-tr (ignore-errors (cl-grpc:transport-close raw-s))))))
+      (cl-grpc:free-ssl-server-credentials server-creds))))

@@ -209,21 +209,18 @@ BODY (originating from FULL-TARGET)."
 from BODY (originating from FULL-TARGET)."
   (let ((entries (%split-comma-endpoints (%strip-uri-authority body))))
     (mapcar (lambda (entry)
-              (if (and (plusp (length entry)) (char= (char entry 0) #\[))
-                  (multiple-value-bind (host port ipv6-p) (parse-host-port entry)
-                    (unless (and ipv6-p (plusp (length host)) (find #\: host))
-                      (error "Invalid IPv6 endpoint ~S in target ~S" entry full-target))
-                    (%validate-port-number port full-target)
-                    (format nil "[~A]:~D" host port))
-                  (let ((colon (position #\: entry :from-end t)))
-                    (unless colon
-                      (error "Invalid IPv6 endpoint ~S in target ~S" entry full-target))
-                    (let ((host (subseq entry 0 colon))
-                          (port (parse-integer entry :start (1+ colon))))
-                      (unless (and (plusp (length host)) (find #\: host))
-                        (error "Invalid IPv6 endpoint ~S in target ~S" entry full-target))
-                      (%validate-port-number port full-target)
-                      (format nil "[~A]:~D" host port)))))
+              (multiple-value-bind (host port)
+                  (if (and (plusp (length entry)) (char= (char entry 0) #\[))
+                      (parse-host-port entry)
+                      (let ((colon (position #\: entry :from-end t)))
+                        (unless colon
+                          (error "Invalid IPv6 endpoint ~S in target ~S" entry full-target))
+                        (values (subseq entry 0 colon)
+                                (parse-integer entry :start (1+ colon)))))
+                (unless (and (plusp (length host)) (find #\: host))
+                  (error "Invalid IPv6 endpoint ~S in target ~S" entry full-target))
+                (%validate-port-number port full-target)
+                (format nil "[~A]:~D" host port)))
             entries)))
 
 (defun %resolve-unix-target (body full-target)
@@ -347,6 +344,10 @@ jittered exponential reconnect backoff."
   (write-timeout nil :type (or null real))
   (on-close nil :type (or null function)))
 
+(defmethod print-object ((sc subchannel) stream)
+  (print-unreadable-object (sc stream :type t :identity t)
+    (format stream "~S ~S" (subchannel-address sc) (subchannel-state sc))))
+
 (defun make-subchannel (address &key (initial-backoff *subchannel-initial-backoff*)
                                      (max-backoff *subchannel-max-backoff*)
                                      (backoff-multiplier *subchannel-backoff-multiplier*)
@@ -427,10 +428,7 @@ with TRANSPORT-FACTORY. Reuses an accepting :READY connection, coalesces
 concurrent :CONNECTING callers with DEADLINE and CANCEL-TOKEN support, respects
 :TRANSIENT-FAILURE exponential backoff when RESPECT-BACKOFF-P is true, and
 releases SC's lock while dialing so concurrent close never stalls."
-  (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-    (error 'grpc-call-error
-           :call-error :grpc-status-cancelled
-           :status-message "Call cancelled"))
+  (%check-cancel-token cancel-token)
   ;; Lock-free fast path when SC already has an accepting :READY connection.
   (let ((fast-conn (subchannel-connection sc)))
     (when (and fast-conn
@@ -447,10 +445,7 @@ releases SC's lock while dialing so concurrent close never stalls."
                   (condvar-broadcast (subchannel-connect-cv sc)))))
            (bordeaux-threads:with-lock-held ((subchannel-lock sc))
              (loop
-               (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-                 (error 'grpc-call-error
-                        :call-error :grpc-status-cancelled
-                        :status-message "Call cancelled"))
+               (%check-cancel-token cancel-token)
                (let ((stale (%subchannel-retire-stale-conn-locked sc)))
                  (when stale
                    (push stale to-close)))
@@ -465,23 +460,17 @@ releases SC's lock while dialing so concurrent close never stalls."
                    ((eq state :connecting)
                     ;; Another thread is already dialing this subchannel; wait for it.
                     (let ((gen (subchannel-connect-generation sc))
-                          (wait-timeout nil))
-                      (when deadline
-                        (let ((rem (- deadline (monotonic-time-seconds))))
-                          (when (<= rem 0.0d0)
-                            (return-from subchannel-get-connection
-                              (values nil :deadline-exceeded
-                                      (make-condition 'grpc-call-error
-                                                      :call-error :grpc-status-deadline-exceeded
-                                                      :status-message
-                                                      "Deadline exceeded waiting for channel connect"))))
-                          (setf wait-timeout (max 0.001d0 rem))))
+                          (wait-timeout (%deadline-wait-timeout deadline)))
+                      (when (eq wait-timeout :expired)
+                        (return-from subchannel-get-connection
+                          (values nil :deadline-exceeded
+                                  (make-condition 'grpc-call-error
+                                                  :call-error :grpc-status-deadline-exceeded
+                                                  :status-message
+                                                  "Deadline exceeded waiting for channel connect"))))
                       (condvar-wait (subchannel-connect-cv sc) (subchannel-lock sc)
                                     :timeout wait-timeout)
-                      (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-                        (error 'grpc-call-error
-                               :call-error :grpc-status-cancelled
-                               :status-message "Call cancelled"))
+                      (%check-cancel-token cancel-token)
                       (when (and (/= gen (subchannel-connect-generation sc))
                                  (eq (subchannel-state sc) :transient-failure))
                         (return-from subchannel-get-connection
@@ -635,6 +624,15 @@ releases SC's lock while dialing so concurrent close never stalls."
   (write-timeout nil :type (or null real))
   (on-close nil :type (or null function)))
 
+(defmethod print-object ((pool subchannel-pool) stream)
+  (print-unreadable-object (pool stream :type t :identity t)
+    (let ((scs (subchannel-pool-subchannels pool)))
+      (format stream "~S ~S (~D subchannel~:P)~:[~; closed~]"
+              (subchannel-pool-target pool)
+              (subchannel-pool-policy pool)
+              (if scs (length scs) 0)
+              (subchannel-pool-closed-p pool)))))
+
 (defun make-subchannel-pool (target transport-factory
                              &key (policy :pick-first)
                                   (initial-backoff *subchannel-initial-backoff*)
@@ -749,10 +747,7 @@ passing TARGET through directly if DNS lookup fails."
 Signals GRPC-CALL-ERROR (:GRPC-STATUS-CANCELLED, :GRPC-STATUS-DEADLINE-EXCEEDED,
 or :GRPC-STATUS-UNAVAILABLE) if cancelled, DEADLINE expires, or no subchannel is
 currently reachable."
-  (when (and cancel-token (%cancel-token-cancelled-p cancel-token))
-    (error 'grpc-call-error
-           :call-error :grpc-status-cancelled
-           :status-message "Call cancelled"))
+  (%check-cancel-token cancel-token)
   (when (subchannel-pool-closed-p pool)
     (error 'grpc-call-error
            :call-error :grpc-status-unavailable
@@ -766,40 +761,7 @@ currently reachable."
          (factory (subchannel-pool-transport-factory pool))
          (policy (subchannel-pool-policy pool))
          (last-err nil))
-    (ecase policy
-      (:pick-first
-       ;; Fast path: reuse any already-ready accepting subchannel.
-       (dotimes (i n)
-         (let* ((sc (svref scs i))
-                (conn (subchannel-connection sc)))
-           (when (and conn
-                      (eq (subchannel-state sc) :ready)
-                      (http2-connection-accepting-streams-p conn))
-             (return-from subchannel-pool-pick-connection conn))))
-       ;; Slow path: try each subchannel in order, respecting backoff and deadline.
-       (dotimes (i n)
-         (multiple-value-bind (conn state err)
-             (subchannel-get-connection (svref scs i) factory
-                                        :respect-backoff-p t
-                                        :deadline deadline
-                                        :cancel-token cancel-token)
-           (when conn
-             (return-from subchannel-pool-pick-connection conn))
-           (when (eq state :deadline-exceeded)
-             (error err))
-           (when (eq state :shutdown)
-             (error 'grpc-call-error
-                    :call-error :grpc-status-unavailable
-                    :status-message "Channel is closed"))
-           (when err
-             (setf last-err err)))))
-      (:round-robin
-       (let ((start (bordeaux-threads:with-lock-held ((subchannel-pool-lock pool))
-                      (let ((idx (mod (subchannel-pool-rr-index pool) n)))
-                        (setf (subchannel-pool-rr-index pool) (mod (1+ idx) n))
-                        idx))))
-         (dotimes (offset n)
-           (let ((sc (svref scs (mod (+ start offset) n))))
+    (flet ((try-subchannel (sc)
              (multiple-value-bind (conn state err)
                  (subchannel-get-connection sc factory
                                             :respect-backoff-p t
@@ -814,7 +776,27 @@ currently reachable."
                         :call-error :grpc-status-unavailable
                         :status-message "Channel is closed"))
                (when err
-                 (setf last-err err))))))))
+                 (setf last-err err)))))
+      (ecase policy
+        (:pick-first
+         ;; Fast path: reuse any already-ready accepting subchannel.
+         (dotimes (i n)
+           (let* ((sc (svref scs i))
+                  (conn (subchannel-connection sc)))
+             (when (and conn
+                        (eq (subchannel-state sc) :ready)
+                        (http2-connection-accepting-streams-p conn))
+               (return-from subchannel-pool-pick-connection conn))))
+         ;; Slow path: try each subchannel in order, respecting backoff and deadline.
+         (dotimes (i n)
+           (try-subchannel (svref scs i))))
+        (:round-robin
+         (let ((start (bordeaux-threads:with-lock-held ((subchannel-pool-lock pool))
+                        (let ((idx (mod (subchannel-pool-rr-index pool) n)))
+                          (setf (subchannel-pool-rr-index pool) (mod (1+ idx) n))
+                          idx))))
+           (dotimes (offset n)
+             (try-subchannel (svref scs (mod (+ start offset) n))))))))
     (error 'grpc-call-error
            :call-error :grpc-status-unavailable
            :status-message

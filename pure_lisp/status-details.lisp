@@ -191,6 +191,14 @@ a string, and DETAILS is a list of (type-url . value-bytes) cons cells."
   (message "" :type string)
   (details nil :type list))
 
+(defmethod print-object ((sd status-details) stream)
+  (print-unreadable-object (sd stream :type t :identity t)
+    (format stream "~S~@[ ~S~] (~D detail~:P)"
+            (status-details-code sd)
+            (when (plusp (length (status-details-message sd)))
+              (status-details-message sd))
+            (length (status-details-details sd)))))
+
 (defun make-status-details (&key (code :grpc-status-ok) (message "") details)
   "Creates a STATUS-DETAILS struct. CODE may be a gRPC status keyword or
 integer; DETAILS is a list of (type-url . value-bytes) or (type-url value-bytes)
@@ -304,8 +312,8 @@ list of (type-url . value-bytes) Any entries) to google.rpc.Status wire bytes."
 STATUS-DETAILS is non-nil and the header is not already present."
   (if (or (null status-details)
           (find "grpc-status-details-bin" trailing-metadata
-                :key (lambda (entry) (string-downcase (string (car entry))))
-                :test #'string=))
+                :key (lambda (entry) (string (car entry)))
+                :test #'string-equal))
       trailing-metadata
       (let ((encoded (%status-details-to-bytes status-code status-message status-details)))
         (if encoded
