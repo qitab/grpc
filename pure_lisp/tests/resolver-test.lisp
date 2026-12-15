@@ -188,7 +188,7 @@ resolve-target dispatch, and unregister-resolver cleanup for custom schemes."
         (bordeaux-threads:with-lock-held (lock)
           (setf release-p t)
           (cl-grpc::condvar-broadcast release-cv))
-        (assert-eql :aborted (bordeaux-threads:join-thread dialer-thread))
+        (assert-eql :aborted (values (bordeaux-threads:join-thread dialer-thread)))
         ;; Waiter must wake up and proceed (not deadlock) rather than stay wedged.
         (bordeaux-threads:join-thread waiter-thread)
         (assert-eql :transient-failure (second waiter-result))
@@ -374,7 +374,7 @@ bypasses failed endpoints without failing RPCs, and rebalances on recovery."
 
 ;;; Live Dual-Stack IPv6 & Multi-Server TCP Round-Robin Tests (SBCL & CCL)
 
-#+(or sbcl ccl)
+#+(or sbcl ccl abcl)
 (deftest test-live-tcp-round-robin-and-ipv6 (resolver-suite)
   "Verify live TCP multi-server :round-robin over ipv4: and IPv6 loopback
 connectivity ([::1]:0 via ipv6: and dns:///localhost)."

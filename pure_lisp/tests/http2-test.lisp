@@ -865,7 +865,7 @@ reserved header checks."
   (assert-true (cl-grpc::reserved-http2-or-grpc-header-p "GRPC-STATUS"))
   (assert-true (cl-grpc::reserved-http2-or-grpc-header-p "Content-Type")))
 
-#+(or sbcl ccl)
+#+(or sbcl ccl abcl)
 (deftest test-grpc-gzip-end-to-end (http2-suite)
   "Verify gRPC gzip compression end-to-end over HTTP/2 (client->server,
 server->client, bidirectional, and zip-bomb limit)."
@@ -914,13 +914,15 @@ server->client, bidirectional, and zip-bomb limit)."
       (cl-grpc:stop-grpc-server server)
       (bordeaux-threads:join-thread disp-thread))))
 
-#+(or sbcl ccl)
+#+(or sbcl ccl abcl)
 (deftest test-unix-domain-socket-grpc (http2-suite)
   "Verify cl-grpc server and client over a Unix domain socket (unix:/path)."
   (let* ((tmp-dir (or #+sbcl (sb-ext:posix-getenv "TEST_TMPDIR")
                       #+sbcl (sb-ext:posix-getenv "TMPDIR")
                       #+ccl (ccl:getenv "TEST_TMPDIR")
                       #+ccl (ccl:getenv "TMPDIR")
+                      #+abcl (ext:getenv "TEST_TMPDIR")
+                      #+abcl (ext:getenv "TMPDIR")
                       "/tmp"))
          (sock-path (format nil "~A/cl_grpc_uds_~D.sock"
                             tmp-dir (get-universal-time)))

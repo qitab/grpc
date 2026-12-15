@@ -17,8 +17,9 @@ jobs:
     permissions:
       contents: read
     strategy:
+      fail-fast: false
       matrix:
-        lisp: [ sbcl, ccl ]
+        lisp: [ sbcl, ccl, abcl ]
 
     steps:
       - name: Download ccl
@@ -33,6 +34,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y sbcl
+
+      - name: Download ABCL
+        if: matrix.lisp == 'abcl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ant
+          mkdir -p abcl
+          cd abcl
+          git init
+          git remote add origin https://github.com/armedbear/abcl.git
+          git fetch --depth 1 origin f62e256463467d4e4ccb3b70ffb3f5bc7b7c5ad9
+          git checkout FETCH_HEAD
+          ant
 
       - name: Cache Quicklisp
         id: cache-quicklisp
@@ -58,6 +72,9 @@ jobs:
             if [ "${{ matrix.lisp }}" = "ccl" ]; then
               ./ccl/lx86cl64 --load quicklisp.lisp --eval "(quicklisp-quickstart:install :path \"$GITHUB_WORKSPACE/quicklisp/\") (quit)"
               ./ccl/lx86cl64 --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql-util:without-prompting (ql:add-to-init-file)) (quit)'
+            elif [ "${{ matrix.lisp }}" = "abcl" ]; then
+              ./abcl/abcl --batch --load quicklisp.lisp --eval "(quicklisp-quickstart:install :path \"$GITHUB_WORKSPACE/quicklisp/\") (quit)"
+              ./abcl/abcl --batch --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql-util:without-prompting (ql:add-to-init-file)) (quit)'
             else
               sbcl --noinform --non-interactive --load quicklisp.lisp --eval "(quicklisp-quickstart:install :path \"$GITHUB_WORKSPACE/quicklisp/\")"
               sbcl --noinform --non-interactive --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql-util:without-prompting (ql:add-to-init-file))'
@@ -79,6 +96,7 @@ jobs:
           sudo apt-get install -y cmake build-essential autoconf libtool pkg-config
 
       - name: Cache gRPC C++ build
+        if: matrix.lisp != 'abcl'
         id: cache-grpc
         uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
         with:
@@ -88,6 +106,7 @@ jobs:
             ${{ runner.os }}-grpc-
 
       - name: Clone gRPC Github repo
+        if: matrix.lisp != 'abcl'
         run: |
           if [ ! -d "grpc" ]; then
             git clone --recurse-submodules --depth 1 --shallow-submodules --branch v1.81.1 https://github.com/grpc/grpc
@@ -97,6 +116,7 @@ jobs:
           fi
 
       - name: Build and install gRPC c++
+        if: matrix.lisp != 'abcl'
         run: |
           cd grpc &&
           mkdir -p cmake/build &&
@@ -141,7 +161,7 @@ jobs:
           fi
           cd protobuf
           mkdir -p build && cd build
-          cmake -DCMAKE_CXX_STANDARD=17 -Dprotobuf_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=/usr/local/ ..
+          cmake -DCMAKE_CXX_STANDARD=17 -Dprotobuf_BUILD_TESTS=OFF -Dprotobuf_WITH_ZLIB=OFF -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=/usr/local/ ..
           sudo make install -j$(nproc)
           sudo ldconfig
 
@@ -191,6 +211,7 @@ jobs:
             -L/usr/local/lib -lgrpc++ -lgrpc -lgpr $DEP_FLAGS
 
       - name: Load and run tests
+        if: matrix.lisp != 'abcl'
         run: |
           export PATH="$PATH:$GITHUB_WORKSPACE/quicklisp/local-projects/cl-protobufs/protoc/"
           if [ "${{ matrix.lisp }}" = "ccl" ]; then
@@ -214,6 +235,9 @@ jobs:
           if [ "${{ matrix.lisp }}" = "ccl" ]; then
             ./ccl/lx86cl64 --batch --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(asdf:load-system :grpc/pure-lisp)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp)' --eval '(ccl:quit 0)' | tee pure-lisp-report
             ./ccl/lx86cl64 --batch --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(ql:quickload :cffi)' --eval '(asdf:load-system :grpc/pure-lisp-tls)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp-tls)' --eval '(ccl:quit 0)' | tee pure-lisp-tls-report
+          elif [ "${{ matrix.lisp }}" = "abcl" ]; then
+            ./abcl/abcl --batch --noinform --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(asdf:load-system :grpc/pure-lisp)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(progn (asdf:test-system :grpc/pure-lisp) (ext:quit :status 0))' | tee pure-lisp-report
+            ./abcl/abcl --batch --noinform --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(asdf:load-system :grpc/pure-lisp-tls)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(progn (asdf:test-system :grpc/pure-lisp-tls) (ext:quit :status 0))' | tee pure-lisp-tls-report
           else
             sbcl --noinform --non-interactive --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(asdf:load-system :grpc/pure-lisp)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp)' | tee pure-lisp-report
             sbcl --noinform --non-interactive --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :cl-protobufs)' --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :flexi-streams)' --eval '(ql:quickload :bordeaux-threads)' --eval '(ql:quickload :cffi)' --eval '(asdf:load-system :grpc/pure-lisp-tls)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(asdf:test-system :grpc/pure-lisp-tls)' | tee pure-lisp-tls-report

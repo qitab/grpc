@@ -233,8 +233,14 @@ overflow rejection, and >7-bit Huffman padding rejection."
   (let* ((enc (cl-grpc::make-hpack-context))
          (dec (cl-grpc::make-hpack-context))
          ;; 20 copies of 4-byte UTF-8 char U+1F600 = 80 wire bytes + 1 byte name + 32 = 113 > 100
-         ;; (whereas char count 20 + 1 + 32 = 53 would have bypassed 100).
-         (emoji-str (make-string 20 :initial-element (code-char #x1F600)))
+         ;; (whereas char count 20 + 1 + 32 = 53, or 40 UTF-16 code units + 1 + 32 = 73,
+         ;; would have bypassed 100). Decode via utf8-to-string so ABCL (16-bit chars)
+         ;; receives a valid UTF-16 surrogate pair instead of (code-char #x1F600) => NIL.
+         (emoji (cl-grpc::utf8-to-string
+                 (make-array 4 :element-type '(unsigned-byte 8)
+                               :initial-contents '(#xF0 #x9F #x98 #x80))))
+         (emoji-str (with-output-to-string (s)
+                      (loop repeat 20 do (write-string emoji s))))
          (wire (cl-grpc::hpack-encode-headers enc (list (cons "x" emoji-str)) :huffman nil)))
     (assert-condition cl-grpc:http2-stream-error
                       (cl-grpc::hpack-decode-headers dec wire :max-list-size 100)))

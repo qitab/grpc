@@ -319,8 +319,8 @@ reports/readers, and unknown proto service rejection."
     (let ((conn (cl-grpc::%make-http2-connection :transport c-tr :role :client))
           (pool (cl-grpc:make-thread-pool :max-threads 1 :name "print-pool"))
           (channel (cl-grpc:make-channel "127.0.0.1:1"))
-          (listener #+(or sbcl ccl) (cl-grpc:make-tcp-listener "127.0.0.1:0")
-                    #-(or sbcl ccl) nil)
+          (listener #+(or sbcl ccl abcl) (cl-grpc:make-tcp-listener "127.0.0.1:0")
+                    #-(or sbcl ccl abcl) nil)
           (server (cl-grpc::%make-grpc-server)))
       (unwind-protect
            (let* ((stream (cl-grpc::%make-http2-stream :id 1 :connection conn))

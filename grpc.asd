@@ -70,6 +70,7 @@
                (:file "thread-pool")
                (:file "hpack")
                (:file "transport")
+               (:file "transport-abcl" :if-feature :abcl)
                (:file "framing")
                (:file "http2")
                (:file "resolver")
@@ -96,10 +97,10 @@
    (:file "http2-test")
    (:file "resolver-test")
    (:file "tls-hook-test")
-   #+(or sbcl ccl) (:file "integration-test")
+   #+(or sbcl ccl abcl) (:file "integration-test")
    (:protobuf-source-file "test")
    (:file "unit-test")
-   #+(or sbcl ccl) (:file "cl-protobuf-integration-test")
+   #+(or sbcl ccl abcl) (:file "cl-protobuf-integration-test")
    (:file "ecosystem-test"))
   :perform (test-op (o c)
                     (uiop:symbol-call '#:cl-grpc.test '#:run-all)))
@@ -107,13 +108,14 @@
 (defsystem :grpc/pure-lisp-tls
   :author "Jonathan Godbout <jgodbout@google.com>"
   :version (:read-file-form "version.sexp")
-  :description "Optional OpenSSL TLS 1.2+ (ALPN h2) backend for grpc/pure-lisp"
+  :description "Optional TLS 1.2+ (ALPN h2) backend for grpc/pure-lisp (OpenSSL/CFFI on SBCL/CCL, JVM SSLEngine on ABCL)"
   :license "MIT"
-  :depends-on (:grpc/pure-lisp :cffi :bordeaux-threads)
+  :depends-on (:grpc/pure-lisp (:feature (:not :abcl) :cffi) :bordeaux-threads)
   :serial t
   :pathname "pure_lisp/"
   :in-order-to ((test-op (test-op :grpc/pure-lisp-tls-tests)))
-  :components ((:file "tls")))
+  :components ((:file "tls" :if-feature (:not :abcl))
+               (:file "tls-abcl" :if-feature :abcl)))
 
 (defsystem :grpc/pure-lisp-tls-tests
   :author "Jonathan Godbout <jgodbout@google.com>"

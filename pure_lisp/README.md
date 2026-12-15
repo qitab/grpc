@@ -32,9 +32,10 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
   `*ssl-server-credentials-factory*`, `make-ssl-channel`, `with-ssl-channel`,
   `grpc-ssl-server-credentials-create`, `server-credentials-authorize-call`)
   with zero CFFI/OpenSSL dependencies. Loading optional ASDF system
-  `:grpc/pure-lisp-tls` installs an OpenSSL memory-BIO TLS 1.2+ backend with
-  ALPN `h2` negotiation, in-memory PEM loading, hostname/IP verification, and
-  mTLS client authentication.
+  `:grpc/pure-lisp-tls` installs an OpenSSL memory-BIO TLS 1.2+ backend on
+  SBCL/CCL (or a native JVM `SSLEngine` backend with zero CFFI/OpenSSL
+  dependencies on ABCL) with ALPN `h2` negotiation, in-memory PEM loading,
+  hostname/IP verification, and mTLS client authentication.
 - **Pluggable Name Resolution & Client-Side Load Balancing**: Extensible
   resolver registry (`register-resolver`, `unregister-resolver`,
   `find-resolver`, `resolve-target`) with built-in `dns:///host:port`
@@ -48,8 +49,10 @@ A Common Lisp implementation of gRPC over HTTP/2 (ASDF system `:grpc/pure-lisp`,
   (`transport-read-exact`, `transport-write-all`, `transport-close`,
   `transport-open-p`) with native dual-stack IPv6/IPv4 TCP and Unix domain
   socket (`unix:/path`, `unix:///path`, `make-unix-transport`,
-  `make-unix-listener`) backends on both SBCL (`sb-bsd-sockets`) and Clozure CL
-  (`ccl:make-socket`), plus an in-memory `pipe-transport` for unit testing.
+  `make-unix-listener`) backends on SBCL (`sb-bsd-sockets`), Clozure CL
+  (`ccl:make-socket`), and Armed Bear Common Lisp (Java NIO `SocketChannel` /
+  `ServerSocketChannel` / `Selector` and Java 16+ `UnixDomainSocketAddress`),
+  plus an in-memory `pipe-transport` for unit testing.
   Custom transports (such as TLS) can be plugged in via `make-channel
   :transport-factory ... :scheme "https"` on clients and by specializing
   `server-credentials-valid-p` / `server-credentials-handshake` /
@@ -108,6 +111,7 @@ Set these globally (`setf`): most are read on threads `cl-grpc` creates, which d
 - `thread-pool.lisp` — `bordeaux-threads` worker pool
 - `hpack.lisp` — RFC 7541 HPACK & Huffman codec
 - `transport.lisp` — `transport` protocol, dual-stack SBCL & CCL `tcp-transport` / Unix domain sockets / `tcp-listener`, `pipe-transport`
+- `transport-abcl.lisp` — ABCL Java NIO `tcp-transport` / Unix domain sockets / `tcp-listener` / DNS backend (`:if-feature :abcl`)
 - `framing.lisp` — gRPC length-prefixed framing, compression headers, metadata & status mapping
 - `http2.lisp` — RFC 7540 HTTP/2 framing, stream multiplexing, and flow control
 - `resolver.lisp` — pluggable name resolver registry, subchannel connectivity states & jittered exponential backoff, `:pick-first` & `:round-robin` load balancing
@@ -117,7 +121,8 @@ Set these globally (`setf`): most are read on threads `cl-grpc` creates, which d
 - `protobuf-integration.lisp` — `cl-protobufs` RPC stub integration
 - `health.lisp` — standard `grpc.health.v1.Health` service (`Check`, `Watch`, `List`)
 - `reflection.lisp` — standard `grpc.reflection.v1` / `v1alpha` Server Reflection service
-- `tls.lisp` — optional OpenSSL/CFFI TLS 1.2+ / ALPN `h2` backend (`:grpc/pure-lisp-tls`)
+- `tls.lisp` — optional OpenSSL/CFFI TLS 1.2+ / ALPN `h2` backend (`:grpc/pure-lisp-tls`, SBCL/CCL)
+- `tls-abcl.lisp` — optional JVM `SSLEngine` TLS 1.2+/1.3 / ALPN `h2` backend (`:grpc/pure-lisp-tls`, ABCL, zero CFFI deps)
 
 
 ## Test Suite (`tests/`)

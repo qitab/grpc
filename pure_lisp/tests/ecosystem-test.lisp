@@ -947,7 +947,7 @@ file_by_filename, multi-request bidi streaming, and NOT_FOUND error responses."
 
 ;;; 7. Full TCP Integration with run-grpc-proto-server (SBCL & CCL)
 
-#+(or sbcl ccl)
+#+(or sbcl ccl abcl)
 (eval-when (:load-toplevel :execute)
   ;; Avoid redefining ut-rpc::say-hello when cl-protobuf-integration-test is
   ;; loaded into the same image (e.g. ASDF test-system).
@@ -960,7 +960,7 @@ file_by_filename, multi-request bidi streaming, and NOT_FOUND error responses."
       (ut:make-hello-reply
        :message (concatenate 'string (ut:hello-request.name request) " Back")))))
 
-#+(or sbcl ccl)
+#+(or sbcl ccl abcl)
 (deftest test-tcp-proto-server-with-ecosystem-features (ecosystem-suite)
   "Verify run-grpc-proto-server over TCP with interceptors, CallCredentials,
 Health Checking, and Server Reflection mounted together."

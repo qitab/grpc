@@ -322,7 +322,7 @@ authorizer, and HTTP/2 gRPC over TLS pipe-transport (portable across SBCL & CCL)
                  (cl-grpc:transport-close raw-s)))))
       (cl-grpc:free-ssl-server-credentials server-creds))))
 
-#+(or sbcl ccl)
+#+(or sbcl ccl abcl)
 (deftest test-tls-end-to-end-tcp-with-ssl-channel (tls-suite)
   "Verify real TCP loopback TLS 1.2+/1.3 + ALPN h2 gRPC using run-grpc-server
 with grpc-ssl-server-credentials-create and with-ssl-channel, including server
